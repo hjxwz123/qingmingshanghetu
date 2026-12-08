@@ -20,7 +20,7 @@ http.createServer((req, res) => {
     const key = f + st.mtimeMs; let ent = cache.get(key);
     if (!ent) {
       let body = fs.readFileSync(f);
-      if (u === '/index.html') body = Buffer.from(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body>${body}</body></html>`);
+      if (u === '/index.html' && !/^<!doctype/i.test(body)) body = Buffer.from(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body>${body}</body></html>`);
       const text = /\.(html|js|css|json|bin)$/.test(ext);
       ent = { body, gz: text ? zlib.gzipSync(body, { level: 9 }) : null, etag: `"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"` };
       cache.set(key, ent);
