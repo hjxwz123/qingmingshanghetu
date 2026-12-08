@@ -1,0 +1,6 @@
+# private / local only
+.secret
+server.log
+# large downloaded sources (re-fetch with the scripts in tools/)
+raw/
+tools/node/node_modules/

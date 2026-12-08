@@ -1,0 +1,825 @@
+import * as THREE from './three.js';
+import { MeshBuilder, RNG, lin, mixc, mulc, jitter, clamp, lerp, smoothstep, TAU } from './util.js';
+import { WATER_Y } from './layout.js';
+
+// texture repeats per meter for each material
+const UVS = { roof: 1 / 1.6, thatch: 0.55, wood: 0.75, plaster: 0.45, earth: 0.4, brick: 1.0, cloth: 0.7, mat: 0.6, lattice: 1, sign: 1, dark: 0.5, glow: 1 };
+export const MAT_KEYS = Object.keys(UVS);
+
+// lanterns and lit interiors: positions of every light source, for the dynamic light pool
+export const LIGHTS = [];
+export function lantern(K, x, y, z, col = [1.0, 0.84, 0.55], r = 0.2, cord = 0.35) {
+  K.wood.cyl([x, y + r * 1.22, z], [x, y + r * 1.22 + cord, z], 0.007, 0.007, 3, [0.3, 0.26, 0.22]);
+  K.wood.cyl([x, y + r * 1.02, z], [x, y + r * 1.24, z], r * 0.42, r * 0.42, 8, [0.25, 0.2, 0.17]);
+  K.wood.cyl([x, y - r * 1.24, z], [x, y - r * 1.02, z], r * 0.38, r * 0.38, 8, [0.25, 0.2, 0.17]);
+  K.glow.sphere(x, y, z, r, 10, 8, col, 1.25);
+  const v = new THREE.Vector3(x, y, z); if (K.glow.m) v.applyMatrix4(new THREE.Matrix4().fromArray(K.glow.m)); LIGHTS.push({ x: v.x, y: v.y, z: v.z, c: col });
+}
+export function makeMaterials(T, signTex, uGlow = { value: 0 }) {
+  const std = (o) => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0, ...o });
+  const glow = std({ roughness: 0.55, side: THREE.DoubleSide });
+  glow.onBeforeCompile = (sh) => { sh.uniforms.uGlow = uGlow; sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uGlow;').replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance = vColor.rgb * vec3(1.0, 0.8, 0.6) * uGlow * 1.7;'); };
+  glow.customProgramCacheKey = () => 'qmglow';
+  const lat = std({ map: T.lattice, roughness: 0.85 });
+  lat.onBeforeCompile = (sh) => { sh.uniforms.uGlow = uGlow; sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uGlow;').replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * vec3(1.0, 0.6, 0.28) * uGlow * 0.5;'); };
+  lat.customProgramCacheKey = () => 'qmlattice';
+  return {
+    glow,
+    roof: std({ map: T.roof.map, normalMap: T.roof.normalMap, roughnessMap: T.roof.arm || null, aoMap: T.roof.arm || null, aoMapIntensity: 0.8, roughness: T.roof.arm ? 1 : 0.8, normalScale: new THREE.Vector2(1.3, 1.3) }),
+    thatch: std({ map: T.thatch.map, normalMap: T.thatch.normalMap, roughnessMap: T.thatch.arm || null, aoMap: T.thatch.arm || null, roughness: T.thatch.arm ? 1 : 0.97, normalScale: new THREE.Vector2(1.5, 1.5) }),
+    wood: std({ map: T.wood.map, normalMap: T.wood.normalMap, roughnessMap: T.wood.arm || null, aoMap: T.wood.arm || null, aoMapIntensity: 0.7, roughness: T.wood.arm ? 1 : 0.78 }),
+    plaster: std({ map: T.plaster.map, normalMap: T.plaster.normalMap, roughnessMap: T.plaster.arm || null, roughness: T.plaster.arm ? 1 : 0.93 }),
+    earth: std({ map: (T.rammed || T.earth).map, normalMap: (T.rammed || T.earth).normalMap, roughnessMap: (T.rammed || T.earth).arm || null, aoMap: (T.rammed || T.earth).arm || null, roughness: 1 }),
+    brick: std({ map: T.brick.map, normalMap: T.brick.normalMap, roughness: 0.9 }),
+    cloth: std({ map: T.cloth.map, normalMap: T.cloth.normalMap, roughness: 0.92, side: THREE.DoubleSide }),
+    mat: std({ map: T.mat.map, normalMap: T.mat.normalMap, roughness: 0.92, side: THREE.DoubleSide }),
+    lattice: lat,
+    sign: std({ map: signTex, roughness: 0.75 }),
+    dark: std({ roughness: 1 }),
+  };
+}
+
+export class Kit {
+  constructor(cellX = 120, cellZ = 200) { this.cx = cellX; this.cz = cellZ; this.cells = new Map(); }
+  at(x, z) {
+    const i = Math.floor((x + 520) / this.cx), j = Math.floor((z + 320) / this.cz); const k = i * 100 + j;
+    let c = this.cells.get(k);
+    if (!c) { c = {}; for (const m of MAT_KEYS) { const b = new MeshBuilder(null, 256); b.uvScale = UVS[m]; c[m] = b; } this.cells.set(k, c); }
+    return c;
+  }
+  static push(c, x, y, z, ry) { for (const m of MAT_KEYS) c[m].pushTR(x, y, z, ry); }
+  static pushM(c, m4) { for (const m of MAT_KEYS) c[m].push(m4); }
+  static pop(c) { for (const m of MAT_KEYS) c[m].pop(); }
+  build(materials, group) {
+    let tris = 0;
+    for (const c of this.cells.values()) for (const m of MAT_KEYS) {
+      const b = c[m]; if (b.empty) continue;
+      const mesh = new THREE.Mesh(b.toGeometry(), materials[m]);
+      mesh.castShadow = m !== 'sign' && m !== 'lattice' && m !== 'dark' && m !== 'glow'; mesh.receiveShadow = true; mesh.matrixAutoUpdate = false;
+      tris += b.ni / 3; group.add(mesh);
+    }
+    return tris;
+  }
+}
+
+// ---------------------------------------------------------------- palette
+const C = {
+  roof: lin(0xffffff, 0.92), ridge: lin(0x3a3a38), wood: [0.95, 0.9, 0.84], woodDark: [0.62, 0.55, 0.5], red: [1.45, 0.42, 0.40], green: [0.42, 0.75, 0.6],
+  plaster: [0.95, 0.93, 0.9], dado: [0.62, 0.55, 0.46], interior: [0.32, 0.29, 0.26], soffit: [0.6, 0.52, 0.45], earth: [1, 1, 1], brick: [0.95, 0.95, 0.95],
+  thatchUnder: [0.45, 0.4, 0.33], dark: lin(0x120e0b), mud: [1.0, 0.94, 0.86], white: [1, 1, 1],
+};
+
+// ---------------------------------------------------------------- roofs
+// Builds a curved roof in local coords. w,d = wall rectangle; type gable|hip|xieshan; mat roof|thatch.
+export function roof(K, r) {
+  const thatch = r.mat === 'thatch';
+  const B = K[r.mat]; const Bu = thatch ? K.thatch : K.wood;
+  const X = r.w / 2 + r.o, Z = r.d / 2 + r.o;
+  const H = r.pitch * Z;
+  const prof = (t) => 0.36 * t + 0.64 * t * t;
+  const yq = (q) => r.eaveY + H * prof(clamp(q / Z, 0, 1));
+  const type = r.type;
+  const g = type === 'xieshan' ? Math.min(Z * 0.5, X * 0.36) : 0;
+  const Rr = type === 'hip' ? Math.max(0, X - Z) : type === 'xieshan' ? X - g : X;
+  const Lc = thatch ? 0 : type === 'gable' ? (r.lift ?? 0.6) * 0.25 : (r.lift ?? 0.6);
+  const lift = (x, z) => { const a = Math.abs(x) / X, b = Math.abs(z) / Z; return Lc * a * a * a * b * b * b; };
+  const xm = (q) => (type === 'gable' ? X : Math.max(X - q, Rr));
+  const uvs = B.uvScale; const th = thatch ? 0.34 : 0.17;
+  const tint = r.tint || C.roof; const soff = thatch ? C.thatchUnder : C.soffit;
+  const NQ = thatch ? 5 : 7;
+  const qs = []; for (let i = 0; i <= NQ; i++) qs.push(Z * i / NQ);
+  if (g > 0) { let k = 0; while (k < qs.length && qs[k] < g) k++; if (Math.abs(qs[k] - g) > 0.05 && Math.abs(qs[k - 1] - g) > 0.05) qs.splice(k, 0, g); else if (Math.abs(qs[k] - g) <= 0.05) qs[k] = g; else qs[k - 1] = g; }
+  const arc = [0]; for (let i = 1; i < qs.length; i++) arc.push(arc[i - 1] + Math.hypot(qs[i] - qs[i - 1], yq(qs[i]) - yq(qs[i - 1])));
+  const NU = Math.max(4, Math.round((2 * X) / 1.5));
+  const rows = qs.length - 1;
+  const eaveDark = (j) => (thatch ? 1 : 1 - 0.18 * (1 - j / rows));
+  for (const sz of [1, -1]) {
+    const P = (i, j, o, dy) => { const q = qs[j]; const m = xm(q); const x = -m + (2 * m * i) / NU; const z = sz * (Z - q); o[0] = x; o[1] = yq(q) + lift(x, z) + dy; o[2] = z; o[3] = x * uvs * sz; o[4] = arc[j] * uvs; };
+    B.grid(NU, rows, (i, j, o) => P(i, j, o, 0), tint, sz < 0, (i, j) => mulc(tint, eaveDark(j)));
+    Bu.grid(NU, rows, (i, j, o) => P(i, j, o, -th), soff, sz > 0);
+    // eave fascia
+    const a = [0, 0, 0, 0, 0], b = [0, 0, 0, 0, 0];
+    for (let i = 0; i < NU; i++) {
+      P(i, 0, a, 0); P(i + 1, 0, b, 0);
+      if (sz > 0) Bu.quad([a[0], a[1] - th, a[2]], [b[0], b[1] - th, b[2]], [b[0], b[1], b[2]], [a[0], a[1], a[2]], thatch ? soff : C.woodDark);
+      else Bu.quad([b[0], b[1] - th, b[2]], [a[0], a[1] - th, a[2]], [a[0], a[1], a[2]], [b[0], b[1], b[2]], thatch ? soff : C.woodDark);
+    }
+    // gable / xieshan side edge strip along x = ±m (rows whose edge is vertical-ish)
+    if (type !== 'hip') {
+      for (const sx of [1, -1]) for (let j = 0; j < rows; j++) {
+        const q0 = qs[j], q1 = qs[j + 1]; if (type === 'xieshan' && q0 < g - 1e-3) continue;
+        const x0 = sx * xm(q0), x1 = sx * xm(q1), z0 = sz * (Z - q0), z1 = sz * (Z - q1);
+        const y0 = yq(q0) + lift(x0, z0), y1 = yq(q1) + lift(x1, z1);
+        const p0 = [x0, y0, z0], p1 = [x1, y1, z1], p2 = [x1, y1 - th - 0.12, z1], p3 = [x0, y0 - th - 0.12, z0];
+        if (sx * sz > 0) Bu.quad(p3, p2, p1, p0, thatch ? soff : C.woodDark); else Bu.quad(p2, p3, p0, p1, thatch ? soff : C.woodDark);
+      }
+    }
+  }
+  if (type !== 'gable') {
+    const pTop = type === 'hip' ? Math.min(Z, X) : g;
+    const ps = qs.filter((q) => q <= pTop + 1e-4);
+    const parc = arc.slice(0, ps.length);
+    const NZ = Math.max(3, Math.round((2 * Z) / 1.5));
+    for (const sx of [1, -1]) {
+      const P = (k, j, o, dy) => { const p = ps[j]; const zm = Z - p; const z = -zm + (2 * zm * k) / NZ; const x = sx * (X - p); o[0] = x; o[1] = yq(p) + lift(x, z) + dy; o[2] = z; o[3] = -z * uvs * sx; o[4] = parc[j] * uvs; };
+      B.grid(NZ, ps.length - 1, (k, j, o) => P(k, j, o, 0), tint, sx > 0, (k, j) => mulc(tint, eaveDark(j * rows / Math.max(1, ps.length - 1))));
+      Bu.grid(NZ, ps.length - 1, (k, j, o) => P(k, j, o, -th), soff, sx < 0);
+      const a = [0, 0, 0, 0, 0], b = [0, 0, 0, 0, 0];
+      for (let k = 0; k < NZ; k++) {
+        P(k, 0, a, 0); P(k + 1, 0, b, 0);
+        if (sx < 0) Bu.quad([a[0], a[1] - th, a[2]], [b[0], b[1] - th, b[2]], [b[0], b[1], b[2]], [a[0], a[1], a[2]], thatch ? soff : C.woodDark);
+        else Bu.quad([b[0], b[1] - th, b[2]], [a[0], a[1] - th, a[2]], [a[0], a[1], a[2]], [b[0], b[1], b[2]], thatch ? soff : C.woodDark);
+      }
+    }
+  }
+  // pediment (山花) for xieshan
+  if (type === 'xieshan') {
+    const Xg = X - g;
+    for (const sx of [1, -1]) {
+      const xp = sx * (Xg - 0.3); const top = [];
+      const up = qs.filter((q) => q >= g - 1e-4);
+      for (const q of up) top.push([xp, yq(q) - th, Z - q]);
+      for (let i = up.length - 2; i >= 0; i--) top.push([xp, yq(up[i]) - th, -(Z - up[i])]);
+      const base = [xp, yq(g) - th, 0];
+      for (let i = 0; i < top.length - 1; i++) {
+        if (sx > 0) K.wood.tri(base, top[i + 1], top[i], [0.82, 0.76, 0.7]); else K.wood.tri(base, top[i], top[i + 1], [0.82, 0.76, 0.7]);
+      }
+      // base sill
+      K.wood.box(xp, yq(g) - th - 0.25, 0, 0.18, 0.25, 2 * (Z - g), C.woodDark);
+    }
+  }
+  // gable barge boards (博风板)
+  if (type === 'gable') {
+    for (const sx of [1, -1]) {
+      for (const sz of [1, -1]) for (let j = 0; j < rows; j++) {
+        const q0 = qs[j], q1 = qs[j + 1]; const x = sx * (X + 0.03);
+        const z0 = sz * (Z - q0), z1 = sz * (Z - q1); const y0 = yq(q0) + lift(x, z0) + 0.04, y1 = yq(q1) + lift(x, z1) + 0.04;
+        const p0 = [x, y0, z0], p1 = [x, y1, z1], p2 = [x, y1 - 0.42, z1], p3 = [x, y0 - 0.42, z0];
+        if (sx * sz > 0) Bu.quad(p3, p2, p1, p0, thatch ? soff : C.woodDark); else Bu.quad(p2, p3, p0, p1, thatch ? soff : C.woodDark);
+      }
+    }
+  }
+  // ridges
+  const yR = yq(Z);
+  if (thatch) {
+    if (Rr > 0.2) K.thatch.cyl([-Rr - 0.1, yR - 0.05, 0], [Rr + 0.1, yR - 0.05, 0], 0.34, 0.34, 7, mulc(C.thatchUnder, 1.4), true);
+    else K.thatch.sphere(0, yR, 0, 0.45, 6, 4, mulc(C.thatchUnder, 1.4));
+  } else {
+    const rc = C.ridge;
+    if (Rr > 0.2) K.roof.box(0, yR - 0.18, 0, 2 * Rr + (type === 'gable' ? 0.2 : 0.5), 0.55, 0.38, rc);
+    // ridge-end ornaments
+    for (const sx of [1, -1]) {
+      const xe = sx * (Rr + (type === 'gable' ? 0.0 : 0.15));
+      if (r.chiwen) { K.roof.box(xe, yR, 0, 0.32, 1.0, 0.55, rc); K.roof.box(xe - sx * 0.18, yR + 0.75, 0, 0.3, 0.45, 0.42, rc); }
+      else K.roof.box(xe, yR + 0.2, 0, 0.28, 0.42, 0.4, rc);
+    }
+    // hip ridges
+    if (type !== 'gable') {
+      const qEnd = type === 'hip' ? Math.min(Z, X) : g;
+      const hq = qs.filter((q) => q <= qEnd + 1e-4);
+      for (const sx of [1, -1]) for (const sz of [1, -1]) {
+        for (let j = 0; j < hq.length - 1; j++) {
+          const q0 = hq[j], q1 = hq[j + 1];
+          const x0 = sx * (X - q0), x1 = sx * (X - q1), z0 = sz * (Z - q0), z1 = sz * (Z - q1);
+          K.roof.beam([x0, yq(q0) + lift(x0, z0) + 0.13, z0], [x1, yq(q1) + lift(x1, z1) + 0.13, z1], 0.26, 0.26, rc);
+        }
+        // upturned tip
+        const xa = sx * X, za = sz * Z; K.roof.beam([xa, yq(0) + lift(xa, za) + 0.13, za], [xa + sx * 0.25, yq(0) + lift(xa, za) + 0.38, za + sz * 0.25], 0.2, 0.2, rc);
+      }
+      if (type === 'xieshan') {
+        const Xg = X - g; const up = qs.filter((q) => q >= g - 1e-4);
+        for (const sx of [1, -1]) for (const sz of [1, -1]) for (let j = 0; j < up.length - 1; j++) {
+          const x = sx * (Xg - 0.05);
+          K.roof.beam([x, yq(up[j]) + 0.12, sz * (Z - up[j])], [x, yq(up[j + 1]) + 0.12, sz * (Z - up[j + 1])], 0.24, 0.24, rc);
+        }
+      }
+    }
+  }
+  return { ridgeY: yR, X, Z, yq, th };
+}
+
+// ---------------------------------------------------------------- signs
+export function signQuad(K, atlas, id, cx, cy, cz, width, ry = 0, both = true) {
+  const s = atlas.map[id]; if (!s) return 0;
+  const h = width / s.aspect; const [u0, v0, u1, v1] = s.uv;
+  const c = Math.cos(ry), sn = Math.sin(ry);
+  const P = (lx, ly, lz) => [cx + lx * c + lz * sn, cy + ly, cz - lx * sn + lz * c];
+  const hw = width / 2;
+  K.sign.quad(P(-hw, 0, 0.035), P(hw, 0, 0.035), P(hw, h, 0.035), P(-hw, h, 0.035), C.white, [u0, v0, u1, v1]);
+  if (both) K.sign.quad(P(hw, 0, -0.035), P(-hw, 0, -0.035), P(-hw, h, -0.035), P(hw, h, -0.035), C.white, [u0, v0, u1, v1]);
+  K.wood.boxR(cx, cy - 0.03, cz, width + 0.08, h + 0.06, 0.06, ry, C.woodDark);
+  return h;
+}
+
+// ---------------------------------------------------------------- small furniture & props (local coords)
+export function table(K, x, z, ry, rng, withBench = true) {
+  const c = Math.cos(ry), s = Math.sin(ry); const T = (lx, lz) => [x + lx * c + lz * s, z - lx * s + lz * c];
+  const wc = mulc(C.wood, rng.range(0.6, 0.85));
+  K.wood.boxR(x, 0.74, z, 1.25, 0.06, 0.72, ry, wc);
+  for (const [lx, lz] of [[-0.55, -0.3], [0.55, -0.3], [0.55, 0.3], [-0.55, 0.3]]) { const p = T(lx, lz); K.wood.box(p[0], 0, p[1], 0.06, 0.74, 0.06, wc); }
+  if (withBench) for (const lz of [-0.62, 0.62]) { const p = T(0, lz); K.wood.boxR(p[0], 0.43, p[1], 1.2, 0.05, 0.24, ry, wc); for (const lx of [-0.5, 0.5]) { const q = T(lx, lz); K.wood.box(q[0], 0, q[1], 0.05, 0.43, 0.18, wc); } }
+  // a bowl or jug
+  if (rng.chance(0.7)) K.plaster.lathe(x, 0.8, z, [[0, 0], [0.08, 0.01], [0.1, 0.06], [0.0, 0.06]], 6, [0.55, 0.5, 0.45]);
+}
+function jar(K, x, y, z, s, col) { K.earth.lathe(x, y, z, [[0, 0], [0.18 * s, 0.02], [0.27 * s, 0.25 * s], [0.25 * s, 0.5 * s], [0.13 * s, 0.62 * s], [0.14 * s, 0.7 * s], [0, 0.7 * s]], 8, col || [0.55, 0.42, 0.32]); }
+function basket(K, x, y, z, r, h, col) { K.mat.lathe(x, y, z, [[0, 0], [r * 0.8, 0.01], [r, h], [r * 0.95, h], [0, h * 0.7]], 8, col || [0.9, 0.85, 0.7]); }
+function goods(K, x, y, z, w, d, rng) {
+  const n = rng.int(3, 7);
+  for (let i = 0; i < n; i++) {
+    const px = x + rng.range(-w / 2 + 0.15, w / 2 - 0.15), pz = z + rng.range(-d / 2 + 0.12, d / 2 - 0.12); const k = rng.next();
+    if (k < 0.35) basket(K, px, y, pz, rng.range(0.12, 0.2), rng.range(0.1, 0.2), jitter([0.85, 0.78, 0.6], rng, 0.15));
+    else if (k < 0.6) jar(K, px, y, pz, rng.range(0.4, 0.6));
+    else if (k < 0.8) K.cloth.box(px, y, pz, rng.range(0.15, 0.3), rng.range(0.08, 0.2), rng.range(0.15, 0.3), jitter(rng.pick([[0.8, 0.75, 0.6], [0.5, 0.3, 0.2], [0.35, 0.45, 0.55], [0.7, 0.2, 0.15]]), rng, 0.15));
+    else K.dark.sphere(px, y + 0.08, pz, 0.09, 5, 3, rng.pick([[0.5, 0.25, 0.1], [0.45, 0.4, 0.15], [0.6, 0.5, 0.3]]));
+  }
+}
+export { goods, jar, basket };
+
+// ---------------------------------------------------------------- 彩楼欢门 (decorated gateway of poles)
+export function caiLou(K, W, H, zf, rng) {
+  const nP = Math.max(5, Math.round(W / 0.85));
+  const pole = (a, b, c, w = 0.09) => K.wood.beam(a, b, w, w, c);
+  const reds = [[1.5, 0.35, 0.3], [0.35, 0.75, 0.5], [1.3, 1.0, 0.35]];
+  const heights = [];
+  for (let i = 0; i <= nP; i++) { const x = -W / 2 + (i * W) / nP; const t = 1 - Math.abs(x) / (W / 2); heights.push(H * (0.62 + 0.38 * Math.pow(t, 0.6)) + rng.range(-0.25, 0.25)); }
+  for (const pz of [zf, zf + 1.05]) {
+    for (let i = 0; i <= nP; i++) {
+      const x = -W / 2 + (i * W) / nP, h = heights[i];
+      const col = i % 3 === 0 ? mulc(C.red, 0.85) : C.wood;
+      pole([x, -0.3, pz], [x, h, pz], col, i === 0 || i === nP ? 0.14 : 0.08);
+      // decorated tips
+      K.cloth.box(x, h - 0.1, pz, 0.22, 0.32, 0.22, reds[(i + (pz > zf ? 1 : 0)) % 3]);
+      pole([x, h + 0.2, pz], [x + rng.range(-0.15, 0.15), h + 0.75, pz], C.woodDark, 0.04);
+    }
+    // horizontal bars
+    for (let y = 0.7; y < H; y += 0.72) {
+      const door = y < 3.4; let a = -1;
+      for (let i = 0; i <= nP; i++) {
+        const x = -W / 2 + (i * W) / nP; const ok = heights[i] > y + 0.2 && !(door && Math.abs(x) < W / 2 - 1.0);
+        if (ok && a < 0) a = i;
+        if ((!ok || i === nP) && a >= 0) { const e = ok ? i : i - 1; if (e > a) pole([-W / 2 + (a * W) / nP, y, pz], [-W / 2 + (e * W) / nP, y, pz], C.wood, 0.06); a = -1; }
+      }
+    }
+    // diagonal braces in upper tiers
+    for (let i = 0; i < nP; i++) {
+      const x0 = -W / 2 + (i * W) / nP, x1 = -W / 2 + ((i + 1) * W) / nP; const hm = Math.min(heights[i], heights[i + 1]) - 0.4;
+      if (hm > 4) pole([x0, 3.6, pz], [x1, hm, pz], C.woodDark, 0.045);
+    }
+  }
+  // tie the two planes
+  for (let i = 0; i <= nP; i += 2) { const x = -W / 2 + (i * W) / nP; for (let y = 3.6; y < heights[i] - 0.3; y += 1.44) pole([x, y, zf], [x, y, zf + 1.05], C.wood, 0.06); }
+  // lintel cloth band over the doorway and colored festoons
+  K.cloth.box(0, 3.35, zf - 0.05, W - 1.6, 0.42, 0.06, [1.35, 0.35, 0.3]);
+  for (let k = 0; k < 3; k++) { const y = 4.6 + k * 1.3; if (y > H - 0.6) break; K.cloth.box(0, y, zf - 0.06, W * (0.7 - k * 0.15), 0.18, 0.05, reds[k % 3]); }
+  return heights;
+}
+
+// ---------------------------------------------------------------- generic Song timber building
+// ---------------------------------------------------------------- interiors: furniture by kind of building (ground floor, local coords, y0 = floor)
+function stool(K, x, y0, z, c) { K.wood.box(x, y0 + 0.42, z, 0.36, 0.04, 0.36, c); for (const [dx, dz] of [[-0.14, -0.14], [0.14, -0.14], [0.14, 0.14], [-0.14, 0.14]]) K.wood.box(x + dx, y0, z + dz, 0.04, 0.42, 0.04, c); }
+function sqTable(K, x, y0, z, sz, c) { K.wood.box(x, y0 + 0.74, z, sz, 0.05, sz, c); for (const [dx, dz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) K.wood.box(x + dx * (sz / 2 - 0.06), y0, z + dz * (sz / 2 - 0.06), 0.06, 0.74, 0.06, c); }
+function furnish(K, b, y0, w, d, xDoor, rng, woodC, solids, gy) {
+  const add = (lx, lz, hw, hd, h) => solids && solids.push(world(b, lx, lz, hw, hd, gy + y0, h));
+  const wc = mulc(C.wood, rng.range(0.55, 0.75)), dark = mulc(C.woodDark, 0.7);
+  const L = -w / 2 + 0.35, Rr = w / 2 - 0.35, Bk = -d / 2 + 0.3, Fr = d / 2 - 0.45;
+  const farSide = xDoor > 0 ? -1 : 1; // furniture goes on the side away from the door
+  const lamp = (x, y, z) => lantern(K, x, y + 0.16, z, [1.0, 0.8, 0.5], 0.07, 0.0);
+  if (b.type === 'farm') {
+    // earthen kang bed, stove with pot, water jars, a low table, baskets
+    const kx = farSide * (w / 2 - 1.1); K.earth.box(kx, y0, Bk + 0.9, 2.0, 0.55, 1.6, [0.62, 0.52, 0.4]); K.mat.box(kx, y0 + 0.55, Bk + 0.9, 1.9, 0.03, 1.5, [0.75, 0.66, 0.46]); add(kx, Bk + 0.9, 1.0, 0.8, 0.6);
+    const sx = -farSide * (w / 2 - 0.8); K.brick.box(sx, y0, Bk + 0.5, 1.1, 0.75, 0.8, [0.55, 0.5, 0.46]); jar(K, sx, y0 + 0.75, Bk + 0.5, 0.55, [0.25, 0.22, 0.2]); add(sx, Bk + 0.5, 0.55, 0.4, 0.8);
+    for (let i = 0; i < 2; i++) { jar(K, sx + (i ? 0.5 : -0.1), y0, Bk + 1.3 + i * 0.05, 1.0); }
+    sqTable(K, kx, y0 + 0.55, Bk + 0.9, 0.6, wc); basket(K, sx - farSide * 0.9, y0, Fr - 0.3, 0.25, 0.3); lamp(kx + 0.2, y0 + 0.55 + 0.79, Bk + 0.9);
+  } else if (b.type === 'warehouse') {
+    for (let i = 0; i < 10; i++) { const x = rng.range(L + 0.5, Rr - 0.5), z = rng.range(Bk + 0.5, Fr - 1.6); if (Math.abs(x - xDoor) < 1.0 && z > 0) continue; const h = rng.range(0.4, 1.2);
+      if (rng.chance(0.5)) { K.cloth.box(x, y0, z, 0.9, h, 0.6, jitter([0.78, 0.7, 0.52], rng, 0.1)); } else K.wood.box(x, y0, z, 0.8, h, 0.8, jitter(dark, rng, 0.1)); add(x, z, 0.45, 0.4, h); }
+    for (let i = 0; i < 4; i++) jar(K, L + 0.4 + i * 0.7, y0, Fr - 0.3, 1.1);
+  } else if (b.type === 'hall') {
+    // altar table with incense burner and candles, offering bowls, a plaque on the back wall
+    K.wood.box(0, y0, Bk + 0.6, Math.min(3.2, w * 0.4), 0.95, 0.9, C.red); add(0, Bk + 0.6, Math.min(1.6, w * 0.2), 0.45, 1.0);
+    K.earth.lathe(0, y0 + 0.95, Bk + 0.6, [[0, 0], [0.22, 0.02], [0.26, 0.18], [0.2, 0.26], [0, 0.26]], 10, [0.3, 0.26, 0.2]);
+    for (const sx of [-1, 1]) { K.wood.cyl([sx * 0.9, y0 + 0.95, Bk + 0.6], [sx * 0.9, y0 + 1.2, Bk + 0.6], 0.03, 0.03, 6, [0.8, 0.2, 0.15]); lantern(K, sx * 0.9, y0 + 1.27, Bk + 0.6, [1.0, 0.75, 0.4], 0.04, 0); }
+    K.wood.box(0, y0 + 2.1, -d / 2 + 0.2, 1.8, 0.7, 0.06, [0.1, 0.1, 0.12]);
+    for (const sx of [-1, 1]) { K.cloth.box(sx * 1.5, y0, Bk + 2.2, 0.6, 0.12, 0.6, [0.55, 0.2, 0.15]); }
+  } else if (b.type === 'gatehouse') {
+    for (const sx of [-1, 1]) { K.wood.box(sx * (w / 2 - 0.5), y0 + 0.42, 0, 0.4, 0.05, d - 1.2, wc); add(sx * (w / 2 - 0.5), 0, 0.2, d / 2 - 0.6, 0.47); }
+  } else {
+    const shop = b.type === 'shop' || b.type === 'shed';
+    if (b.front !== 'open' && b.front !== 'shutters') {
+      if (shop) { // shelves of goods and a counter
+        const sw = Math.min(w * 0.6, 5); K.wood.box(farSide * (w / 2 - sw / 2 - 0.3) * 0.4, y0, Bk + 0.3, sw, 1.8, 0.45, dark); for (const yy of [0.6, 1.2, 1.8]) goods(K, farSide * (w / 2 - sw / 2 - 0.3) * 0.4, y0 + yy, Bk + 0.3, sw - 0.2, 0.35, rng); add(farSide * (w / 2 - sw / 2 - 0.3) * 0.4, Bk + 0.3, sw / 2, 0.25, 1.8);
+        const cw = Math.min(w * 0.35, 3); const cx = farSide * (w / 2 - cw / 2 - 0.4); K.wood.box(cx, y0, Fr - 0.6, cw, 0.95, 0.55, woodC); goods(K, cx, y0 + 0.95, Fr - 0.6, cw, 0.4, rng); add(cx, Fr - 0.6, cw / 2, 0.3, 1.0); lamp(cx + cw * 0.3, y0 + 0.95, Fr - 0.6);
+      } else { // a dwelling: bed with curtains, table and stools, cabinet, screen
+        const bx = farSide * (w / 2 - 1.15); K.wood.box(bx, y0, Bk + 0.75, 2.0, 0.45, 1.3, dark); K.cloth.box(bx, y0 + 0.45, Bk + 0.75, 1.9, 0.08, 1.2, jitter([0.78, 0.72, 0.6], rng, 0.1)); K.cloth.box(bx - farSide * 0.7, y0 + 0.53, Bk + 0.35, 0.4, 0.12, 0.25, [0.6, 0.3, 0.25]); add(bx, Bk + 0.75, 1.0, 0.65, 0.6);
+        for (const [cx, cz] of [[bx - 1, Bk + 1.4], [bx + 1, Bk + 1.4], [bx - 1, Bk + 0.1], [bx + 1, Bk + 0.1]]) K.wood.cyl([cx, y0, cz], [cx, y0 + 2.2, cz], 0.03, 0.03, 4, dark);
+        K.cloth.box(bx, y0 + 2.15, Bk + 0.75, 2.05, 0.05, 1.35, [0.85, 0.82, 0.74]); K.cloth.box(bx, y0 + 0.55, Bk + 1.42, 2.0, 1.6, 0.02, [0.8, 0.76, 0.66]);
+        const tx = -farSide * Math.min(w / 2 - 1.2, 1.6); sqTable(K, tx, y0, -0.2, 0.8, wc); stool(K, tx - 0.65, y0, -0.2, wc); stool(K, tx + 0.65, y0, -0.2, wc); add(tx, -0.2, 0.42, 0.42, 0.8); lamp(tx, y0 + 0.79, -0.2);
+        K.wood.box(-farSide * (w / 2 - 0.55), y0, Bk + 0.25, 0.9, 1.7, 0.45, dark); add(-farSide * (w / 2 - 0.55), Bk + 0.25, 0.45, 0.25, 1.7);
+        K.wood.box(0, y0, Bk + 0.1, Math.min(2.2, w * 0.3), 1.9, 0.05, [0.72, 0.62, 0.48]); // painted screen
+      }
+    } else if (!b.tables) { // open shops already have shelves and a counter: add a table at the back
+      const tx = farSide * (w / 2 - 1.2); sqTable(K, tx, y0, Bk + 1.6, 0.75, wc); stool(K, tx - 0.6, y0, Bk + 1.6, wc); add(tx, Bk + 1.6, 0.4, 0.4, 0.8); lamp(tx, y0 + 0.79, Bk + 1.6);
+    }
+  }
+}
+
+export function buildHouse(kit, b, ctx) {
+  const { heightAt, atlas } = ctx;
+  const rng = new RNG(Math.floor((b.x * 131 + b.z * 977) * 13) | 0);
+  const K = kit.at(b.x, b.z);
+  const w = b.w, d = b.d;
+  // ground
+  let gy = b.y0;
+  if (gy == null) {
+    const c = Math.cos(b.rot || 0), s = Math.sin(b.rot || 0); let mx = -1e9, mn = 1e9;
+    for (const [dx, dz] of [[0, 0], [-1, -1], [1, -1], [1, 1], [-1, 1]]) { const h = heightAt(b.x + dx * w / 2 * c + dz * d / 2 * s, b.z - dx * w / 2 * s + dz * d / 2 * c); mx = Math.max(mx, h); mn = Math.min(mn, h); }
+    gy = b.stilts ? Math.max(mx, 0.1) : mx; b._gmin = mn;
+  }
+  b.gy = gy;
+  Kit.push(K, b.x, gy, b.z, b.rot || 0);
+  const farm = b.type === 'farm';
+  const thatchRoof = b.roof === 'thatch' || b.roof === 'thatchHip';
+  const bh = b.base ?? 0.4; const colH = b.colH ?? 3.3; const stories = b.stories || 1;
+  const woodC = b.red ? C.red : farm ? mulc(C.wood, rng.range(0.65, 0.8)) : jitter(rng.chance(0.3) ? C.woodDark : C.wood, rng, 0.08);
+  const plasterC = jitter(C.plaster, rng, 0.05); const roofT = mulc(C.roof, rng.range(0.82, 1.02));
+  const wallMat = farm ? 'earth' : 'plaster'; const wallC = farm ? jitter(C.mud, rng, 0.06) : plasterC;
+  const drop = (b._gmin != null ? gy - b._gmin : 0) + 0.5;
+  const nb0 = Math.max(1, Math.round(w / (farm ? 3.0 : 3.4))); const openFront = !b.front || b.front === 'open';
+  const stepX = openFront || b.type === 'pavilion' ? 0 : -w / 2 + (Math.floor(nb0 / 2) + 0.5) * (w / nb0);
+  // platform
+  if (b.stilts) {
+    K.wood.box(0, bh - 0.18, 0, w + 0.6, 0.18, d + 0.6, C.woodDark);
+    for (let x = -w / 2; x <= w / 2 + 0.01; x += w / Math.max(2, Math.round(w / 2.5))) for (let z = -d / 2; z <= d / 2 + 0.01; z += d / 2) K.wood.cyl([x, WATER_Y - 2.2 - gy, z], [x, bh - 0.18, z], 0.13, 0.12, 6, C.woodDark);
+  } else if (bh > 0.05) {
+    K[farm ? 'earth' : 'brick'].box(0, -drop, 0, w + 0.7, bh + drop, d + 0.7, farm ? C.earth : mulc(C.brick, 0.9), '', farm ? C.earth : [0.75, 0.72, 0.68]);
+    if (bh > 0.3) { for (let k = 1, n = Math.max(1, Math.ceil(bh / 0.42) - 1); k <= n; k++) K[farm ? 'earth' : 'brick'].box(stepX, -drop, d / 2 + 0.35 + 0.35 * k, 1.8, bh * (1 - k / (n + 1)) + drop, 0.7, mulc(C.brick, 0.85 - k * 0.04)); }
+  }
+  const Y0 = bh;
+  let floorTop = Y0, roofBase;
+  const nb = Math.max(1, Math.round(w / (farm ? 3.0 : 3.4))); const bw = w / nb;
+  const halls = b.type === 'hall' || b.dougong;
+  const rc = halls ? 0.18 : farm ? 0.11 : 0.13;
+
+  const storey = (y0, ch, front, isTop) => {
+    const yT = y0 + ch;
+    // columns
+    const ns = Math.max(1, Math.round(d / 3.6));
+    const colAt = (x, z) => { K.wood.cyl([x, y0, z], [x, yT, z], rc * 1.06, rc * 0.94, halls ? 8 : 6, woodC); if (!farm && y0 === Y0) K.brick.box(x, y0 - 0.02, z, rc * 3.2, 0.14, rc * 3.2, [0.7, 0.68, 0.64]); };
+    for (let i = 0; i <= nb; i++) { const x = -w / 2 + i * bw; colAt(x, d / 2); colAt(x, -d / 2); }
+    for (let k = 1; k < ns; k++) { const z = -d / 2 + (k * d) / ns; colAt(-w / 2, z); colAt(w / 2, z); }
+    // beams
+    K.wood.box(0, yT - 0.34, d / 2, w + 0.42, 0.34, 0.24, woodC); K.wood.box(0, yT - 0.34, -d / 2, w + 0.42, 0.34, 0.24, woodC);
+    K.wood.box(w / 2, yT - 0.34, 0, 0.24, 0.34, d + 0.42, woodC); K.wood.box(-w / 2, yT - 0.34, 0, 0.24, 0.34, d + 0.42, woodC);
+    if (halls) K.wood.box(0, yT, 0, w + 0.6, 0.12, d + 0.6, woodC);
+    const wh = ch - 0.34;
+    // back & side walls (with dado)
+    const wallT = farm ? 0.34 : 0.2;
+    const dadoH = farm ? 0 : 0.75;
+    const wall = (cx, cz, sx, sz) => {
+      if (dadoH > 0) { K.plaster.box(cx, y0, cz, sx + (sx > sz ? 0 : 0.03), dadoH, sz + (sz > sx ? 0 : 0.03), C.dado); }
+      K[wallMat].box(cx, y0 + dadoH, cz, sx, wh - dadoH, sz, wallC);
+    };
+    const openAll = b.type === 'pavilion';
+    if (openAll) {
+      // low railings all round
+      for (const [ax, az, bx2, bz2] of [[-w / 2, -d / 2, w / 2, -d / 2], [w / 2, -d / 2, w / 2, d / 2], [-w / 2, d / 2, -w / 2, -d / 2]]) {
+        K.wood.beam([ax, y0 + 0.85, az], [bx2, y0 + 0.85, bz2], 0.09, 0.09, woodC); K.wood.beam([ax, y0 + 0.4, az], [bx2, y0 + 0.4, bz2], 0.05, 0.05, woodC);
+      }
+      K.wood.box(0, y0, 0, w - 0.3, 0.05, d - 0.3, mulc(C.woodDark, 0.7));
+      return yT;
+    }
+    wall(0, -d / 2, w, wallT);
+    const sideWin = !farm && rng.chance(0.5);
+    if (y0 === Y0) b._side = {};
+    for (const sx of [1, -1]) {
+      if (b.type === 'shed' && rng.chance(0.6)) continue;
+      if (y0 === Y0) b._side[sx] = true;
+      wall(sx * w / 2, 0, wallT, d);
+      if (sideWin) K.lattice.quad([sx * (w / 2 + 0.12), y0 + 1.0, sx * 0.7], [sx * (w / 2 + 0.12), y0 + 1.0, -sx * 0.7], [sx * (w / 2 + 0.12), y0 + 2.0, -sx * 0.7], [sx * (w / 2 + 0.12), y0 + 2.0, sx * 0.7], C.white, [0.5, 0, 1, 1]);
+    }
+    // front
+    const zF = d / 2;
+    const latt = (x0, x1, ya, yb, paper) => K.lattice.quad([x0, ya, zF + 0.13], [x1, ya, zF + 0.13], [x1, yb, zF + 0.13], [x0, yb, zF + 0.13], C.white, paper ? [0.5, 0, 1, 1] : [0, 0, 0.5, 1]);
+    if (front === 'open' || front === 'shutters') {
+      // interior: dark floor, shaded back wall
+      K.wood.box(0, y0, 0, w - 0.3, 0.05, d - 0.3, mulc(C.woodDark, 0.55));
+      K.plaster.box(0, y0, -d / 2 + 0.14, w - 0.4, wh, 0.04, C.interior);
+      for (const sx of [1, -1]) K.plaster.box(sx * (w / 2 - 0.14), y0, 0, 0.04, wh, d - 0.4, C.interior);
+      // shelves with goods
+      if (rng.chance(0.75)) { const sw = w * rng.range(0.4, 0.8); K.wood.box(0, y0, -d / 2 + 0.55, sw, 1.1, 0.6, C.woodDark); K.wood.box(0, y0 + 1.6, -d / 2 + 0.4, sw, 0.05, 0.4, C.woodDark); goods(K, 0, y0 + 1.1, -d / 2 + 0.55, sw, 0.5, rng); goods(K, 0, y0 + 1.65, -d / 2 + 0.4, sw, 0.3, rng); }
+      // counter
+      if (b.counter || rng.chance(0.5)) { const cw = Math.min(w * 0.38, 4.2); const side = rng.sign(); K.wood.box(side * (w / 2 - cw / 2 - 0.3), y0, zF - 0.6, cw, 0.95, 0.55, woodC); goods(K, side * (w / 2 - cw / 2 - 0.3), y0 + 0.95, zF - 0.6, cw, 0.45, rng); }
+      if (front === 'shutters') {
+        for (let i = 0; i < nb; i++) {
+          if (i === Math.floor(nb / 2)) continue;
+          const x = -w / 2 + (i + 0.5) * bw; const hh = rng.chance(0.5) ? wh : wh * 0.45;
+          K.wood.box(x, y0, zF, bw - 0.12, hh, 0.07, mulc(woodC, 0.85));
+        }
+      }
+    } else {
+      const doorBay = Math.floor(nb / 2);
+      for (let i = 0; i < nb; i++) {
+        const x0 = -w / 2 + i * bw + 0.12, x1 = -w / 2 + (i + 1) * bw - 0.12, xc = (x0 + x1) / 2;
+        if (i === doorBay && y0 === Y0) {
+          // an open doorway: both leaves swung into the room
+          const narrow = front === 'wall' || farm; const ow = narrow ? Math.min(1.5, bw - 0.7) : Math.min(2.4, bw - 0.3); const dh = narrow ? 2.15 : 2.45;
+          const sideW = (bw - 0.18 - ow) / 2;
+          if (narrow) { for (const sx of [-1, 1]) K[wallMat].box(xc + sx * (ow / 2 + sideW / 2), y0, zF, sideW, wh, wallT, wallC); K[wallMat].box(xc, y0 + dh, zF, ow, wh - dh, wallT, wallC); }
+          else { K.wood.box(xc, y0 + dh, zF, bw - 0.2, wh - dh, 0.14, woodC); if (sideW > 0.08) for (const sx of [-1, 1]) K.wood.box(xc + sx * (ow / 2 + sideW / 2), y0, zF, sideW, dh, 0.12, mulc(woodC, 0.85)); }
+          for (const sx of [-1, 1]) K.wood.box(xc + sx * (ow / 2 + 0.05), y0, zF, 0.1, dh, 0.22, woodC);
+          K.wood.box(xc, y0 - 0.02, zF, ow + 0.2, 0.12, 0.3, mulc(woodC, 0.8)); // threshold
+          const lw = ow / 2; for (const sx of [-1, 1]) K.wood.boxR(xc + sx * (ow / 2 - 0.05), y0 + 0.02, zF - 0.08 - lw / 2, lw, dh - 0.06, 0.06, Math.PI / 2, mulc(woodC, 0.72));
+          b._door = { x: xc, w: ow };
+        } else if (i === doorBay && front !== 'wall') {
+          // upper storey: a closed door
+          K.wood.box(xc, y0 + 2.45, zF, bw - 0.2, wh - 2.45, 0.14, woodC);
+          K.dark.box(xc, y0, zF - 0.05, bw - 0.25, 2.45, 0.06, C.dark);
+          const lw = (bw - 0.3) / 2;
+          K.wood.box(xc - lw / 2 - 0.02, y0, zF + 0.04, lw, 2.4, 0.07, mulc(woodC, 0.75));
+          K.wood.boxR(xc + lw * 0.9, y0, zF - lw * 0.45, lw, 2.4, 0.07, -1.2, mulc(woodC, 0.75));
+        } else if (front === 'wall' || farm) {
+          K[wallMat].box(xc, y0, zF, bw - 0.18, wh, wallT, wallC);
+          if (farm && i !== doorBay && rng.chance(0.6)) K.lattice.quad([xc - 0.4, y0 + 1.1, zF + 0.19], [xc + 0.4, y0 + 1.1, zF + 0.19], [xc + 0.4, y0 + 1.8, zF + 0.19], [xc - 0.4, y0 + 1.8, zF + 0.19], C.white, [0, 0, 0.5, 1]);
+
+        } else {
+          K.plaster.box(xc, y0, zF, bw - 0.18, 0.85, 0.18, C.dado);
+          K.wood.box(xc, y0 + 0.85, zF, bw - 0.14, 0.08, 0.22, woodC);
+          latt(x0, x1, y0 + 0.93, y0 + wh - 0.25, rng.chance(0.4));
+          if (y0 === Y0) { const zi = zF - 0.06; K.lattice.quad([x1, y0 + 0.93, zi], [x0, y0 + 0.93, zi], [x0, y0 + wh - 0.25, zi], [x1, y0 + wh - 0.25, zi], C.white, [0.5, 0, 1, 1]); K.plaster.box(xc, y0, zF - 0.1, bw - 0.18, 0.85, 0.04, C.interior); }
+          else K.dark.box(xc, y0 + 0.93, zF - 0.04, bw - 0.2, wh - 1.18, 0.05, C.dark);
+          K.wood.box(xc, y0 + wh - 0.25, zF, bw - 0.14, 0.25, 0.2, woodC);
+        }
+      }
+      if (y0 === Y0) {
+        // interior: floor and lime-washed (or earthen) wall linings, so the inside reads as a room
+        if (farm) K.earth.box(0, y0 - 0.02, 0, w - 0.3, 0.05, d - 0.3, [0.56, 0.48, 0.38]); else K.wood.box(0, y0 - 0.02, 0, w - 0.3, 0.05, d - 0.3, mulc(C.woodDark, 0.62));
+        const lin2 = farm ? [0.66, 0.58, 0.47] : [0.78, 0.74, 0.67];
+        K[farm ? 'earth' : 'plaster'].box(0, y0, -d / 2 + wallT / 2 + 0.02, w - wallT - 0.1, wh, 0.03, lin2);
+        for (const sx of [1, -1]) if (b._side?.[sx]) K[farm ? 'earth' : 'plaster'].box(sx * (w / 2 - wallT / 2 - 0.02), y0, 0, 0.03, wh, d - wallT - 0.1, lin2);
+      }
+    }
+    if (y0 === Y0 && stories === 2) K.wood.box(0, yT - 0.42, 0, w - 0.3, 0.06, d - 0.3, mulc(C.woodDark, 0.7)); // ceiling of the ground floor
+    return yT;
+  };
+
+  const frontLow = b.front || 'open';
+  let yTop = storey(Y0, colH, frontLow, stories === 1);
+  if (b.type !== 'pavilion' && !b.noInterior) furnish(K, b, Y0, w, d, b._door ? b._door.x : 0, rng, woodC, ctx.solids, gy);
+  // dougong bracket sets
+  const dgH = halls ? 0.75 : 0.18;
+  if (halls) {
+    const dg = (x, z, sz) => {
+      K.wood.box(x, yTop, z, 0.42, 0.2, 0.42, woodC);
+      K.wood.box(x, yTop + 0.2, z + sz * 0.12, 0.85, 0.16, 0.32, C.green);
+      K.wood.box(x, yTop + 0.36, z + sz * 0.28, 1.2, 0.16, 0.28, woodC);
+      K.wood.box(x, yTop + 0.26, z + sz * 0.45, 0.2, 0.2, 1.0, woodC);
+      K.wood.box(x, yTop + 0.52, z + sz * 0.62, 0.9, 0.16, 0.26, C.green);
+    };
+    for (let i = 0; i <= nb; i++) { const x = -w / 2 + i * bw; dg(x, d / 2, 1); dg(x, -d / 2, -1); if (i < nb) { dg(x + bw / 2, d / 2, 1); dg(x + bw / 2, -d / 2, -1); } }
+    K.wood.box(0, yTop + 0.62, d / 2 + 0.75, w + 1.6, 0.18, 0.2, woodC); K.wood.box(0, yTop + 0.62, -d / 2 - 0.75, w + 1.6, 0.18, 0.2, woodC);
+  }
+  if (stories === 2) {
+    // skirt roof & balcony (平坐)
+    const yb = yTop + 0.1;
+    K.roof.grid(Math.max(4, Math.round(w / 1.5)), 1, (i, j, o) => { const x = -w / 2 - 0.9 + (w + 1.8) * i / Math.max(4, Math.round(w / 1.5)); const z = d / 2 + 1.25 - j * 1.25; o[0] = x; o[1] = yb - 0.55 + j * 0.62; o[2] = z; o[3] = x * UVS.roof; o[4] = j * 1.4 * UVS.roof; }, roofT, false);
+    K.wood.box(0, yb + 0.1, 0, w + 0.5, 0.3, d + 0.5, mulc(woodC, 0.9));
+    floorTop = yb + 0.4;
+    // railing on the balcony front
+    const zR = d / 2 + 0.2;
+    for (let x = -w / 2; x <= w / 2 + 0.01; x += 1.1) K.wood.box(x, floorTop, zR, 0.08, 0.95, 0.08, b.red ? C.red : woodC);
+    K.wood.box(0, floorTop + 0.9, zR, w + 0.1, 0.08, 0.1, b.red ? C.red : woodC); K.wood.box(0, floorTop + 0.45, zR, w + 0.1, 0.05, 0.06, b.red ? C.red : woodC);
+    yTop = storey(floorTop, colH * 0.86, 'lattice', true);
+  }
+  const beamTop = yTop + dgH;
+  // roof
+  const overhang = b.over ?? (thatchRoof ? 0.6 : halls ? 1.6 : rng.range(1.0, 1.3));
+  const pitch = b.pitch ?? (thatchRoof ? rng.range(0.78, 0.95) : halls ? 0.5 : rng.range(0.52, 0.62));
+  let rtype = b.roof === 'thatch' ? 'gable' : b.roof === 'thatchHip' ? 'hip' : b.roof === 'gableZ' ? 'gable' : b.roof;
+  const rmat = thatchRoof ? 'thatch' : 'roof';
+  const swap = b.roof === 'gableZ' || ((rtype === 'hip' || rtype === 'xieshan') && w < d);
+  const rw = swap ? d : w, rd = swap ? w : d;
+  const th = thatchRoof ? 0.34 : 0.17;
+  const Zr = rd / 2 + overhang; const Hr = pitch * Zr; const pr = (t) => 0.36 * t + 0.64 * t * t;
+  const eaveY = beamTop + 0.05 + th - Hr * pr(overhang / Zr);
+  if (swap) Kit.push(K, 0, 0, 0, Math.PI / 2);
+  const R = roof(K, { w: rw, d: rd, o: overhang, eaveY, pitch, type: rtype, mat: rmat, tint: roofT, chiwen: halls || b.caiLou, lift: halls ? 0.85 : 0.6 });
+  // gable infill triangles under gable roofs (both faces)
+  if (rtype === 'gable') {
+    for (const sx of [1, -1]) {
+      const x = sx * rw / 2; const N = 8; const pts = [];
+      for (let i = 0; i <= N; i++) { const z = -rd / 2 + (rd * i) / N; pts.push([x, R.yq(Zr - Math.abs(z)) - th - 0.02, z]); }
+      const base = [x, beamTop, 0];
+      const gm = farm ? 'earth' : 'plaster';
+      for (let i = 0; i < N; i++) { K[gm].tri(base, sx > 0 ? pts[i] : pts[i + 1], sx > 0 ? pts[i + 1] : pts[i], farm ? wallC : mulc(plasterC, 0.92)); K[gm].tri(base, sx > 0 ? pts[i + 1] : pts[i], sx > 0 ? pts[i] : pts[i + 1], C.interior); }
+      K[gm].quad([x, beamTop - 0.4, -rd / 2], [x, beamTop - 0.4, rd / 2], [x, beamTop, rd / 2], [x, beamTop, -rd / 2], farm ? wallC : plasterC);
+    }
+  }
+  if (swap) Kit.pop(K);
+  // ceiling under roof (keeps interiors dark when seen through open fronts)
+  K.wood.box(0, beamTop - 0.04, 0, w - 0.2, 0.05, d - 0.2, [0.3, 0.24, 0.19], 't'); // plank ceiling (rafters above)
+  for (let x = -w / 2 + 1.0; x < w / 2 - 0.5; x += 1.1) K.wood.box(x, beamTop - 0.16, 0, 0.12, 0.12, d - 0.3, [0.26, 0.2, 0.16]);
+
+  // ---------------- extras
+  const solids = ctx.solids;
+  if (b.awning) {
+    const aw = rng.range(2.2, 3.0); const xa = -w / 2 + 0.2, xb = w / 2 - 0.2; const ya = Y0 + colH - 0.45, yb = bh + 2.25;
+    const N = Math.max(3, Math.round(w / 1.6));
+    K.mat.grid(N, 2, (i, j, o) => { const t = j / 2; const x = lerp(xa, xb, i / N); o[0] = x; o[2] = d / 2 + 0.1 + aw * t; o[1] = lerp(ya, yb, t) - Math.sin(t * Math.PI) * 0.07; o[3] = x * 0.6; o[4] = t * aw * 0.6; }, jitter([0.95, 0.9, 0.82], rng, 0.08));
+    const np = w > 9 ? 3 : 2;
+    for (let i = 0; i < np; i++) { const x = lerp(xa + 0.1, xb - 0.1, i / (np - 1)); K.wood.cyl([x, -drop, d / 2 + aw], [x, yb, d / 2 + aw], 0.05, 0.045, 5, C.woodDark); }
+  }
+  if (b.tables > 0) {
+    const inside = b.front === 'open' && !b.awning && rng.chance(0.5); b._tablesInside = inside || b.type === 'pavilion'; b._floorTop = floorTop;
+    for (let i = 0; i < b.tables; i++) {
+      const x = -w / 2 + 1.2 + (i % Math.max(1, Math.floor((w - 1.6) / 2.2))) * 2.2;
+      const row = Math.floor(i / Math.max(1, Math.floor((w - 1.6) / 2.2)));
+      if (x > w / 2 - 1) continue;
+      if (inside || b.type === 'pavilion') { Kit.push(K, 0, floorTop, 0, 0); table(K, x, d / 2 - 1.4 - row * 1.8, 0, rng); Kit.pop(K); }
+      else { table(K, x, d / 2 + 1.5 + row * 1.6, 0, rng); }
+    }
+  }
+  if (b.umbrella) { const ux = rng.range(-w / 4, w / 4), uz = d / 2 + 2.2; umbrellaAt(K, ux, uz, rng, -drop); }
+  if (b.wheels) { for (let i = 0; i < 3; i++) wheel(K, -w / 2 + 1.5 + i * 1.8, 0.0, d / 2 + 1.0, 0.75, i === 1 ? 0 : Math.PI / 2 - 0.15, rng); }
+  // night: lanterns under the front eaves and a lamp-lit back wall for shops, taverns and tea houses
+  const shopLike = (b.type === 'shop' || b.tables > 0 || (b.signs && b.signs.length)) && b.front !== 'wall' && b.front !== 'door' && b.type !== 'warehouse';
+  if (shopLike && b.type !== 'pavilion') {
+    const red = (b.tables > 0 || /酒|店|正店|脚店|香醪/.test((b.signs || []).map((g) => ctx.signText[g.id] || '').join(''))) && rng.chance(0.6);
+    const col = red ? [1.0, 0.36, 0.2] : [1.0, 0.84, 0.55];
+    for (const sx of w > 7 ? [-1, 1] : [rng.sign ? rng.sign() : 1]) lantern(K, sx * (w / 2 - 0.9), Y0 + colH - 0.78, d / 2 + 0.42, col, 0.19, 0.3);
+    if (b.front === 'open' || b.front === 'shutters') { const zb = -d / 2 + 0.14; K.glow.quad([-w / 2 + 0.4, Y0 + 0.5, zb], [w / 2 - 0.4, Y0 + 0.5, zb], [w / 2 - 0.4, Y0 + colH - 0.7, zb], [-w / 2 + 0.4, Y0 + colH - 0.7, zb], [0.3, 0.2, 0.12]);
+      const v = new THREE.Vector3(0, Y0 + colH * 0.6, d / 2 - 1.2); if (K.glow.m) v.applyMatrix4(new THREE.Matrix4().fromArray(K.glow.m)); LIGHTS.push({ x: v.x, y: v.y, z: v.z, c: [1.0, 0.62, 0.3], room: true }); }
+  } else if (b.type === 'pavilion' && b.tables > 0) lantern(K, 0, Y0 + colH - 0.8, 0, [1.0, 0.84, 0.55], 0.22, 0.3);
+  // signs
+  for (const sg of b.signs || []) {
+    const s = atlas.map[sg.id]; if (!s) continue;
+    if (sg.mount === 'stand') {
+      const side = sg.side || 1; const x = side * (w / 2 - 0.5), z = d / 2 + (b.awning ? 3.4 : 1.1);
+      const width = s.vertical ? 0.5 : 1.4; const ry = s.vertical ? (side > 0 ? Math.PI / 2 : -Math.PI / 2) : 0;
+      K.brick.box(x, -drop, z, 0.55, drop + 0.3, 0.4, [0.7, 0.68, 0.64]);
+      const h = signQuad(K, atlas, sg.id, x, 0.32, z, width, ry);
+      K.wood.box(x, 0.32 + h, z, 0.12, 0.3, 0.12, C.woodDark);
+      solids && solids.push(world(b, x, z, 0.35, 0.35, gy));
+    } else if (sg.mount === 'plaque') {
+      const width = Math.min(w * 0.55, s.vertical ? 0.55 : 0.48 * [...(ctx.signText[sg.id] || 'xx')].length + 0.3);
+      const h = width / s.aspect;
+      signQuad(K, atlas, sg.id, 0, Math.max(Y0 + 2.5, Y0 + colH - 0.42 - h), d / 2 + 0.2, width, 0, false);
+    } else if (sg.mount === 'plaque2') {
+      const width = 1.5; signQuad(K, atlas, sg.id, 0, b.caiLou ? 5.2 : Y0 + colH + 0.8, d / 2 + (b.caiLou ? 1.55 : 0.4), width, 0, true);
+    } else if (sg.mount === 'hang') {
+      const x = (sg.side || 1) * w * 0.25, z = d / 2 + 0.9; const width = 0.7;
+      K.wood.beam([x, Y0 + colH - 0.3, d / 2], [x, Y0 + colH - 0.3, z + 0.1], 0.08, 0.08, C.woodDark);
+      signQuad(K, atlas, sg.id, x, Y0 + colH - 1.15, z, width, Math.PI / 2);
+    }
+  }
+  if (b.caiLou) {
+    const W = Math.min(w * 0.62, 9.5), Hc = (stories === 2 ? 3.3 : 2.85) * colH + 1.2;
+    Kit.push(K, 0, 0, 0, 0); caiLou(K, W, Hc, d / 2 + 1.4, rng); Kit.pop(K);
+    solids && solids.push(world(b, -W / 2, d / 2 + 1.9, 0.3, 0.7, gy), world(b, W / 2, d / 2 + 1.9, 0.3, 0.7, gy));
+    // 栀子灯 lanterns
+    for (const sx of [-1, 1]) lantern(K, sx * (W / 2 - 1.2), 3.0, d / 2 + 1.2, [1.0, 0.86, 0.6], 0.32, 0.5);
+  }
+  Kit.pop(K);
+  if (solids && !b.noSolid) {
+    // walkable platform + steps, thin walls with a gap at the door, a roof slab (camera & rooftop landing), and a nav-only block for the crowd
+    const R0 = b.rot || 0; const wy = gy + bh, whh = beamTop - bh;
+    solids.push({ x: b.x, z: b.z, hw: w / 2 + 0.35, hd: d / 2 + 0.35, ry: R0, y0: gy - 3, y1: gy + bh, kind: 'plat' });
+    if (bh > 0.3) { const n = Math.max(1, Math.ceil(bh / 0.42) - 1); for (let k = 1; k <= n; k++) solids.push(world(b, stepX, d / 2 + 0.35 + 0.35 * k, 0.9, 0.18 + 0.01, gy - 3 + 0.05, 3 + bh * (1 - k / (n + 1)) - 0.05, 'plat')); }
+    if (b.type === 'pavilion') {
+      for (const [lx, lz, hw, hd] of [[0, -d / 2, w / 2, 0.08], [w / 2, 0, 0.08, d / 2], [-w / 2, 0, 0.08, d / 2]]) solids.push(world(b, lx, lz, hw, hd, wy, 0.95, 'prop'));
+    } else {
+      solids.push(world(b, 0, -d / 2, w / 2 + 0.15, 0.2, wy, whh, 'wall'));
+      for (const sx of [1, -1]) if (!b._side || b._side[sx]) solids.push(world(b, sx * w / 2, 0, 0.2, d / 2 + 0.15, wy, whh, 'wall'));
+      const fr = b.front || 'open';
+      if (fr !== 'open') {
+        const dx = b._door ? b._door.x : 0, dw = b._door ? b._door.w : (fr === 'shutters' ? w / nb0 : 1.6);
+        const aL = -w / 2, aR = dx - dw / 2, bL = dx + dw / 2, bR = w / 2;
+        if (aR - aL > 0.1) solids.push(world(b, (aL + aR) / 2, d / 2, (aR - aL) / 2 + 0.1, 0.2, wy, whh, 'wall'));
+        if (bR - bL > 0.1) solids.push(world(b, (bL + bR) / 2, d / 2, (bR - bL) / 2 + 0.1, 0.2, wy, whh, 'wall'));
+      }
+      if (stories === 2) solids.push({ x: b.x, z: b.z, hw: w / 2 + 0.2, hd: d / 2 + 0.2, ry: R0, y0: gy + Y0 + colH - 0.45, y1: gy + floorTop, kind: 'wall' });
+    }
+    solids.push({ x: b.x, z: b.z, hw: w / 2 + 0.5, hd: d / 2 + 0.5, ry: R0, y0: gy + beamTop - 0.05, y1: gy + beamTop + Hr + 0.6, kind: 'bldg' });
+    solids.push({ x: b.x, z: b.z, hw: w / 2 + 0.45, hd: d / 2 + 0.45, ry: R0, y0: gy - 3, y1: gy + beamTop + Hr, kind: 'nav', navOnly: true });
+  }
+  if (b.tables > 0 && solids && !(b.front === 'open' && !b.awning)) {
+    // tables outside: one solid strip
+    solids.push(world(b, 0, d / 2 + 1.5 + 0.8 * Math.floor(b.tables / 4), w / 2 - 0.6, 0.7 + 0.8 * Math.floor(b.tables / 4), gy));
+  }
+  return b;
+}
+function world(b, lx, lz, hw, hd, gy, h = null, kind = 'prop') {
+  const c = Math.cos(b.rot || 0), s = Math.sin(b.rot || 0);
+  return { x: b.x + lx * c + lz * s, z: b.z - lx * s + lz * c, hw, hd, ry: b.rot || 0, y0: h == null ? gy - 3 : gy - 0.05, y1: h == null ? gy + 3 : gy + h, kind };
+}
+
+export function umbrellaAt(K, x, z, rng, y0 = 0, r = 1.7) {
+  K.wood.cyl([x, y0, z], [x, 2.75, z], 0.045, 0.04, 5, C.woodDark);
+  const col = jitter(rng.chance(0.5) ? [0.92, 0.84, 0.66] : [0.8, 0.72, 0.55], rng, 0.08);
+  K.mat.lathe(x, 2.3, z, [[r, 0], [r * 0.75, 0.28], [r * 0.35, 0.5], [0.05, 0.62]], 14, col);
+  // ribs
+  for (let i = 0; i < 8; i++) { const a = (i / 8) * TAU; K.wood.beam([x, 2.86, z], [x + Math.cos(a) * r, 2.28, z + Math.sin(a) * r], 0.025, 0.025, C.woodDark); }
+}
+export function wheel(K, x, y, z, r, ry, rng) {
+  const c = Math.cos(ry), s = Math.sin(ry); const N = 12;
+  const P = (a, rr) => [x + Math.cos(a) * rr * c, y + r + Math.sin(a) * rr, z - Math.cos(a) * rr * s];
+  for (let i = 0; i < N; i++) { const a0 = (i / N) * TAU, a1 = ((i + 1) / N) * TAU; K.wood.beam(P(a0, r), P(a1, r), 0.09, 0.07, C.woodDark); if (i % 2 === 0) K.wood.beam(P(a0, 0.1), P(a0, r), 0.04, 0.04, C.woodDark); }
+  K.wood.cyl([x - s * 0.15, y + r, z - c * 0.15], [x + s * 0.15, y + r, z + c * 0.15], 0.12, 0.12, 6, C.woodDark, true);
+}
+
+// ---------------------------------------------------------------- stalls
+export function buildStall(kit, st, ctx) {
+  const K = kit.at(st.x, st.z); const rng = new RNG((st.x * 1000 + st.z * 37) | 0);
+  const gy = ctx.heightAt(st.x, st.z);
+  Kit.push(K, st.x, gy, st.z, st.rot || 0);
+  if (st.kind === 'umbrella') { umbrellaAt(K, 0, 0, rng, -0.3, rng.range(1.5, 2.0)); K.wood.box(0.5, 0, 0.2, 1.3, 0.75, 0.7, mulc(C.wood, 0.7)); goods(K, 0.5, 0.75, 0.2, 1.2, 0.6, rng); }
+  else if (st.kind === 'awning') {
+    for (const [px, pz] of [[-1.2, -0.9], [1.2, -0.9], [1.2, 0.9], [-1.2, 0.9]]) K.wood.cyl([px, -0.3, pz], [px, pz < 0 ? 2.5 : 2.2, pz], 0.04, 0.04, 5, C.woodDark);
+    K.mat.quad([-1.4, 2.2, 1.0], [1.4, 2.2, 1.0], [1.4, 2.52, -1.0], [-1.4, 2.52, -1.0], jitter([0.9, 0.84, 0.7], rng, 0.1));
+    K.wood.box(0, 0, 0.2, 2.2, 0.78, 0.8, mulc(C.wood, 0.7)); goods(K, 0, 0.78, 0.2, 2.0, 0.7, rng);
+  } else { table(K, 0, 0, 0, rng, false); goods(K, 0, 0.78, 0, 1.1, 0.6, rng); basket(K, 0.9, 0, 0.5, 0.25, 0.3); }
+  if (st.x < -200 && rng.chance(0.45)) { K.wood.cyl([-0.9, -0.3, -0.5], [-0.9, 2.2, -0.5], 0.03, 0.03, 4, C.woodDark); K.wood.beam([-0.9, 2.2, -0.5], [-0.4, 2.2, -0.5], 0.03, 0.03, C.woodDark); lantern(K, -0.4, 1.85, -0.5, [1.0, 0.84, 0.55], 0.14, 0.2); st.night = true; }
+  Kit.pop(K);
+  ctx.solids.push({ x: st.x, z: st.z, hw: 0.8, hd: 0.6, ry: st.rot || 0, y0: gy - 2, y1: gy + 2, kind: 'prop' });
+}
+
+// ---------------------------------------------------------------- props
+export function buildProp(kit, p, ctx) {
+  const K = kit.at(p.x, p.z); const rng = new RNG((p.x * 733 + p.z * 91) | 0); const gy = ctx.heightAt(p.x, p.z);
+  const S = ctx.solids;
+  if (p.type === 'well') {
+    Kit.push(K, p.x, gy, p.z, 0.3);
+    for (const [x, z, sx, sz] of [[0, 0.75, 1.8, 0.3], [0, -0.75, 1.8, 0.3], [0.75, 0, 0.3, 1.2], [-0.75, 0, 0.3, 1.2]]) K.brick.box(x, -0.2, z, sx, 0.75, sz, [0.8, 0.78, 0.74]);
+    K.dark.box(0, 0.3, 0, 1.2, 0.02, 1.2, C.dark, 'b');
+    for (const x of [-1.1, 1.1]) K.wood.cyl([x, 0, 0], [x, 2.1, 0], 0.08, 0.07, 6, C.woodDark);
+    K.wood.cyl([-1.2, 2.0, 0], [1.2, 2.0, 0], 0.08, 0.08, 6, C.woodDark);
+    K.wood.cyl([0.3, 0.55, 0.0], [0.3, 0.9, 0.0], 0.18, 0.2, 7, C.woodDark, true);
+    Kit.pop(K); S.push({ x: p.x, z: p.z, hw: 1.2, hd: 1.2, ry: 0.3, y0: gy - 2, y1: gy + 3, kind: 'prop' });
+  } else if (p.type === 'jarPile') {
+    Kit.push(K, p.x, gy, p.z, 0.2);
+    for (let l = 0; l < 4; l++) for (let i = 0; i < 6 - l; i++) for (let j = 0; j < 3 - (l > 1 ? 1 : 0); j++) jar(K, -2.6 + i * 1.0 + l * 0.5, l * 0.62, -1 + j * 0.95 + l * 0.3, 1.25, jitter([0.5, 0.38, 0.28], rng, 0.1));
+    Kit.pop(K); S.push({ x: p.x, z: p.z, hw: 3.2, hd: 1.8, ry: 0.2, y0: gy - 2, y1: gy + 4, kind: 'prop' });
+  } else if (p.type === 'sacks') {
+    Kit.push(K, p.x, gy, p.z, rng.range(0, 3));
+    for (let l = 0; l < 3; l++) for (let i = 0; i < 5 - l; i++) K.cloth.sphere(-1.4 + i * 0.7 + l * 0.35, 0.22 + l * 0.38, rng.range(-0.1, 0.1), 0.42, 7, 4, jitter([0.82, 0.76, 0.62], rng, 0.08), 0.55, 1, 0.72);
+    Kit.pop(K); S.push({ x: p.x, z: p.z, hw: 2.0, hd: 0.7, ry: 0, y0: gy - 2, y1: gy + 2, kind: 'prop' });
+  } else if (p.type === 'haystack') {
+    Kit.push(K, p.x, gy, p.z, 0);
+    K.thatch.lathe(0, -0.2, 0, [[1.9, 0], [2.1, 0.8], [1.8, 2.0], [1.0, 3.0], [0.25, 3.5], [0, 3.6]], 12, [1.05, 1.0, 0.85]);
+    Kit.pop(K); S.push({ x: p.x, z: p.z, hw: 1.9, hd: 1.9, ry: 0, y0: gy - 2, y1: gy + 4, kind: 'prop' });
+  } else if (p.type === 'wheels') {
+    for (let i = 0; i < 3; i++) wheel(K, p.x - 1 + i * 1.1, gy, p.z + i * 0.2, 0.7, 1.3 + i * 0.2, rng);
+  } else if (p.type === 'flagpole') {
+    Kit.push(K, p.x, gy, p.z, 0.4);
+    K.wood.cyl([0, -0.3, 0], [0, 8.5, 0], 0.09, 0.06, 6, C.woodDark);
+    K.wood.cyl([0, 8.2, 0], [1.9, 8.2, 0], 0.04, 0.04, 5, C.woodDark);
+    signQuad(K, ctx.atlas, p.text, 1.0, 5.3, 0, 1.1, 0, true);
+    Kit.pop(K); S.push({ x: p.x, z: p.z, hw: 0.3, hd: 0.3, ry: 0, y0: gy - 2, y1: gy + 9, kind: 'prop' });
+  } else if (p.type === 'crowPole') {
+    // 相风乌: tall pole with a cross arm and a bird vane
+    Kit.push(K, p.x, gy, p.z, 0.6);
+    K.wood.cyl([0, -0.3, 0], [0, 9, 0], 0.12, 0.08, 7, C.woodDark);
+    K.wood.box(0, 7.6, 0, 1.6, 0.12, 0.12, C.woodDark); K.wood.box(0, 7.6, 0, 0.12, 0.12, 1.6, C.woodDark);
+    K.dark.sphere(0, 9.15, 0, 0.18, 6, 4, [0.12, 0.1, 0.09], 0.8, 1.6, 0.7); K.dark.box(0.2, 9.1, 0, 0.4, 0.05, 0.5, [0.12, 0.1, 0.09]);
+    Kit.pop(K); S.push({ x: p.x, z: p.z, hw: 0.3, hd: 0.3, ry: 0, y0: gy - 2, y1: gy + 9, kind: 'prop' });
+  }
+}
+
+export function buildFence(kit, pts, ctx) {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, z0] = pts[i], [x1, z1] = pts[i + 1]; const L = Math.hypot(x1 - x0, z1 - z0); const n = Math.max(1, Math.round(L / 1.2));
+    const K = kit.at(x0, z0);
+    for (let k = 0; k <= n; k++) { const x = lerp(x0, x1, k / n), z = lerp(z0, z1, k / n); const y = ctx.heightAt(x, z); K.wood.cyl([x, y - 0.2, z], [x, y + 1.25, z], 0.05, 0.04, 4, [0.6, 0.55, 0.48]); }
+    const ya = ctx.heightAt(x0, z0), yb = ctx.heightAt(x1, z1);
+    for (const h of [0.45, 1.0]) K.wood.beam([x0, ya + h, z0], [x1, yb + h, z1], 0.05, 0.05, [0.55, 0.5, 0.44]);
+    // wattle
+    K.mat.quad([x0, ya + 0.1, z0], [x1, yb + 0.1, z1], [x1, yb + 1.1, z1], [x0, ya + 1.1, z0], [0.62, 0.55, 0.45]);
+    ctx.solids.push({ x: (x0 + x1) / 2, z: (z0 + z1) / 2, hw: L / 2, hd: 0.15, ry: -Math.atan2(z1 - z0, x1 - x0), y0: Math.min(ya, yb) - 2, y1: Math.max(ya, yb) + 1.3, kind: 'fence' });
+  }
+}
+export function buildWallSeg(kit, x0, z0, x1, z1, ctx, h = 2.3) {
+  const L = Math.hypot(x1 - x0, z1 - z0); const K = kit.at(x0, z0); const ry = -Math.atan2(z1 - z0, x1 - x0);
+  const y = Math.min(ctx.heightAt(x0, z0), ctx.heightAt(x1, z1));
+  K.plaster.boxR((x0 + x1) / 2, y - 0.4, (z0 + z1) / 2, L + 0.4, h + 0.4, 0.4, ry, C.plaster);
+  K.roof.boxR((x0 + x1) / 2, y + h, (z0 + z1) / 2, L + 0.6, 0.18, 0.75, ry, C.ridge);
+  ctx.solids.push({ x: (x0 + x1) / 2, z: (z0 + z1) / 2, hw: L / 2 + 0.2, hd: 0.3, ry, y0: y - 2, y1: y + h + 0.3, kind: 'wall' });
+}
+
+// ---------------------------------------------------------------- city gate, tower and walls
+function frustum(B, bx0, bx1, bz0, bz1, tx0, tx1, tz0, tz1, y0, y1, col) {
+  const b = [[bx0, y0, bz0], [bx1, y0, bz0], [bx1, y0, bz1], [bx0, y0, bz1]], t = [[tx0, y1, tz0], [tx1, y1, tz0], [tx1, y1, tz1], [tx0, y1, tz1]];
+  B.quad(t[3], t[2], t[1], t[0], col, [tx0 * B.uvScale, tz1 * B.uvScale, tx1 * B.uvScale, tz0 * B.uvScale]);
+  const side = (a, c, d, e) => { const L = Math.hypot(c[0] - a[0], c[2] - a[2]); const hgt = Math.hypot(e[1] - a[1], e[0] - a[0], e[2] - a[2]); B.quad(a, c, d, e, col, [0, y0 * B.uvScale, L * B.uvScale, (y0 + hgt) * B.uvScale]); };
+  side(b[3], b[2], t[2], t[3]); side(b[1], b[0], t[0], t[1]); side(b[2], b[1], t[1], t[2]); side(b[0], b[3], t[3], t[0]);
+}
+
+export function buildGate(kit, plan, ctx) {
+  const G = plan.gate, Wl = plan.wall; const S = ctx.solids;
+  const gx = G.x, gz = G.z, hx = G.sx / 2, hz = G.sz / 2, H = G.h, bat = 1.2;
+  const gy = ctx.heightAt(gx, gz);
+  const K = kit.at(gx, gz);
+  const zp0 = gz - G.passW / 2, zp1 = gz + G.passW / 2;
+  const y0 = gy - 1.5, yT = gy + H;
+  const ph = G.passH, pv = 4.5; // passage top, vertical wall height
+  const E = K.earth;
+  // north & south blocks
+  frustum(E, gx - hx, gx + hx, gz - hz, zp0, gx - hx + bat, gx + hx - bat, gz - hz + bat, zp0, y0, yT, C.earth);
+  frustum(E, gx - hx, gx + hx, zp1, gz + hz, gx - hx + bat, gx + hx - bat, zp1, gz + hz - bat, y0, yT, C.earth);
+  // over passage
+  const bx = (y) => bat * (y - y0) / (yT - y0);
+  frustum(E, gx - hx + bx(gy + ph), gx + hx - bx(gy + ph), zp0, zp1, gx - hx + bat, gx + hx - bat, zp0, zp1, gy + ph, yT, C.earth);
+  E.quad([gx - hx + bx(gy + ph), gy + ph, zp0], [gx + hx - bx(gy + ph), gy + ph, zp0], [gx + hx - bx(gy + ph), gy + ph, zp1], [gx - hx + bx(gy + ph), gy + ph, zp1], mulc(C.earth, 0.5));
+  // trapezoid shoulders inside the passage
+  for (const s of [1, -1]) {
+    const zw = s > 0 ? zp0 : zp1;
+    const xa = gx - hx + bx(gy + pv), xb = gx + hx - bx(gy + pv);
+    const p = (x, y, z) => [x, y, z];
+    if (s > 0) { K.wood.quad(p(xb, gy + pv, zw), p(xa, gy + pv, zw), p(xa, gy + ph, zw + 1.0), p(xb, gy + ph, zw + 1.0), C.woodDark); }
+    else { K.wood.quad(p(xa, gy + pv, zw), p(xb, gy + pv, zw), p(xb, gy + ph, zw - 1.0), p(xa, gy + ph, zw - 1.0), C.woodDark); }
+    // 排叉柱 posts and struts
+    for (let x = gx - hx + 1.6; x < gx + hx - 1.4; x += 1.05) {
+      K.wood.box(x, gy, zw + s * 0.12, 0.26, pv, 0.24, C.woodDark);
+      K.wood.beam([x, gy + pv, zw + s * 0.12], [x, gy + ph, zw + s * 1.0], 0.22, 0.22, C.woodDark);
+    }
+    K.wood.box(gx, gy + pv - 0.25, zw + s * 0.15, G.sx - 3, 0.3, 0.3, C.woodDark);
+  }
+  K.wood.box(gx, gy + ph - 0.25, gz, G.sx - 2.6, 0.25, G.passW - 1.8, C.woodDark);
+  // brick facing at the base of all outer faces
+  K.brick.box(gx, gy - 0.6, gz - hz + (zp0 - gz + hz) / 2, G.sx + 0.2, 2.0, zp0 - (gz - hz) + 0.2, mulc(C.brick, 0.8), 't');
+  K.brick.box(gx, gy - 0.6, zp1 + (gz + hz - zp1) / 2, G.sx + 0.2, 2.0, gz + hz - zp1 + 0.2, mulc(C.brick, 0.8), 't');
+  // gate leaves, swung open
+  // gate leaves swung fully open, folded back flat against the passage walls (the passage stays clear)
+  for (const s of [1, -1]) { const zw = s > 0 ? zp0 + 0.32 : zp1 - 0.32; const lw = G.passW / 2 - 0.05;
+    K.wood.box(gx - hx + 2.0 + lw / 2, gy, zw, lw, pv - 0.15, 0.16, mulc(C.red, 0.7));
+    for (const yy of [0.6, 1.8, 3.0]) K.wood.box(gx - hx + 2.0 + lw / 2, gy + yy, zw + s * 0.1, lw - 0.1, 0.12, 0.05, mulc(C.woodDark, 0.6)); // iron straps
+  }
+  // parapets on top
+  const par = (x0, z0, x1, z1) => { const L = Math.hypot(x1 - x0, z1 - z0); K.brick.boxR((x0 + x1) / 2, yT, (z0 + z1) / 2, L, 1.0, 0.5, -Math.atan2(z1 - z0, x1 - x0), mulc(C.brick, 0.85)); };
+  const tx0 = gx - hx + bat, tx1 = gx + hx - bat, tz0 = gz - hz + bat, tz1 = gz + hz - bat;
+  par(tx1 - 0.25, tz0, tx1 - 0.25, tz1); par(tx0 + 0.25, tz0, tx0 + 0.25, gz - 2.5); par(tx0 + 0.25, gz + 2.5, tx0 + 0.25, tz1);
+  // tower on top
+  ctx.buildHouse({ x: gx, z: gz, y0: yT, rot: Math.PI / 2, w: 17.5, d: 8.4, type: 'hall', roof: 'hip', front: 'lattice', base: 0.5, colH: 4.3, red: true, dougong: true, over: 1.9, pitch: 0.52, noSolid: true, signs: [] });
+  // tower balcony railing (red)
+  const rx0 = gx - 5.3, rx1 = gx + 5.3, rz0 = gz - 10.2, rz1 = gz + 10.2;
+  for (const [a, b] of [[[rx0, rz0], [rx1, rz0]], [[rx1, rz0], [rx1, rz1]], [[rx1, rz1], [rx0, rz1]], [[rx0, rz1], [rx0, rz0]]]) {
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]); const n = Math.round(L / 1.3);
+    for (let i = 0; i <= n; i++) K.wood.box(lerp(a[0], b[0], i / n), yT + 0.5, lerp(a[1], b[1], i / n), 0.1, 1.0, 0.1, C.red);
+    K.wood.beam([a[0], yT + 1.45, a[1]], [b[0], yT + 1.45, b[1]], 0.1, 0.1, C.red);
+  }
+  K.wood.box(gx, yT, gz, 11, 0.5, 21, mulc(C.woodDark, 0.8));
+  // solids
+  S.push({ x: gx, z: (gz - hz + zp0) / 2, hw: hx - 0.6, hd: (zp0 - gz + hz) / 2, ry: 0, y0: gy - 3, y1: yT, kind: 'gate' });
+  S.push({ x: gx, z: (zp1 + gz + hz) / 2, hw: hx - 0.6, hd: (gz + hz - zp1) / 2, ry: 0, y0: gy - 3, y1: yT, kind: 'gate' });
+  S.push({ x: gx, z: gz, hw: hx - 0.6, hd: G.passW / 2, ry: 0, y0: gy + ph, y1: yT, kind: 'gate' });
+  S.push({ x: gx, z: gz, hw: 4.6, hd: 9.2, ry: 0, y0: yT + 0.4, y1: yT + 20, kind: 'bldg' });
+  S.push({ x: gx, z: gz, hw: 5.5, hd: 10.5, ry: 0, y0: yT, y1: yT + 0.5, kind: 'deck' });
+  for (const [x, z, hw, hd] of [[tx1 - 0.25, gz, 0.3, hz - bat], [tx0 + 0.25, (tz0 + gz - 2.5) / 2, 0.3, (gz - 2.5 - tz0) / 2], [tx0 + 0.25, (gz + 2.5 + tz1) / 2, 0.3, (tz1 - gz - 2.5) / 2]]) S.push({ x, z, hw, hd, ry: 0, y0: yT, y1: yT + 1.0, kind: 'wall' });
+
+  // ---- city walls running north and south
+  const wb = Wl.w / 2, wbat = 2.6;
+  const seg = (z0, z1) => {
+    const n = Math.ceil(Math.abs(z1 - z0) / 60);
+    for (let i = 0; i < n; i++) {
+      const a = lerp(z0, z1, i / n), b = lerp(z0, z1, (i + 1) / n); const za = Math.min(a, b), zb = Math.max(a, b);
+      const yb = Math.min(ctx.heightAt(gx, za), ctx.heightAt(gx, zb)) - 1.5; const yt = gy + H;
+      const KK = kit.at(gx, (za + zb) / 2);
+      frustum(KK.earth, gx - wb, gx + wb, za, zb, gx - wb + wbat, gx + wb - wbat, za, zb, yb, yt, C.earth);
+      // crenellated parapet on the outer (east) edge, low wall on the inner edge
+      for (let z = za + 1.5; z < zb - 1; z += 3) KK.brick.box(gx + wb - wbat - 0.3, yt, z, 0.6, 1.7, 1.8, mulc(C.brick, 0.82));
+      KK.brick.box(gx + wb - wbat - 0.3, yt, (za + zb) / 2, 0.6, 0.9, zb - za, mulc(C.brick, 0.82));
+      KK.brick.box(gx - wb + wbat + 0.25, yt, (za + zb) / 2, 0.5, 0.75, zb - za, mulc(C.brick, 0.82));
+      S.push({ x: gx, z: (za + zb) / 2, hw: wb - 1.2, hd: (zb - za) / 2, ry: 0, y0: yb - 2, y1: yt, kind: 'gate' });
+      S.push({ x: gx + wb - wbat - 0.3, z: (za + zb) / 2, hw: 0.35, hd: (zb - za) / 2, ry: 0, y0: yt, y1: yt + 1.7, kind: 'wall' });
+      S.push({ x: gx - wb + wbat + 0.25, z: (za + zb) / 2, hw: 0.3, hd: (zb - za) / 2, ry: 0, y0: yt, y1: yt + 0.9, kind: 'wall' });
+    }
+  };
+  seg(Wl.z0, gz - hz); seg(gz + hz, Wl.z1);
+  // stair (马道) up the inner face north of the gate
+  const sx0 = gx - wb - 3.2, sx1 = gx - wb + 0.4; const zs0 = gz - hz - 34, zs1 = gz - hz - 3; const steps = 34;
+  const KS = kit.at(sx0, (zs0 + zs1) / 2);
+  for (let i = 0; i < steps; i++) {
+    const z = lerp(zs0, zs1, i / steps), z2 = lerp(zs0, zs1, (i + 1) / steps); const y = gy + (H * (i + 1)) / steps;
+    KS.brick.box((sx0 + sx1) / 2, gy - 1, (z + z2) / 2, sx1 - sx0, y - gy + 1, z2 - z + 0.02, mulc(C.brick, 0.88));
+  }
+  KS.brick.box(sx0 - 0.25, gy - 1, (zs0 + zs1) / 2, 0.5, H + 1.6, zs1 - zs0, mulc(C.brick, 0.8)); // outer side wall rising with the stair (approx)
+  S.push({ x: (sx0 + sx1) / 2, z: (zs0 + zs1) / 2, hw: (sx1 - sx0) / 2, hd: (zs1 - zs0) / 2, ry: 0, y0: gy - 2, ramp: { axis: 'z', a: zs0, b: zs1, ya: gy, yb: gy + H }, kind: 'ramp' });
+  S.push({ x: sx0 - 0.25, z: (zs0 + zs1) / 2, hw: 0.3, hd: (zs1 - zs0) / 2, ry: 0, y0: gy - 2, y1: gy + H + 1.6, kind: 'wall' });
+}
+
+// ---------------------------------------------------------------- timber revetments along busy river banks
+export function buildRevetments(kit, plan, ctx) {
+  const L = plan.riverLine;
+  for (let s = 0; s < L.length; s += 0.75) {
+    const a = L.at(s);
+    for (const side of [-1, 1]) {
+      const off = a.w / 2 - 0.15; const x = a.x - a.dz * side * off, z = a.z + a.dx * side * off;
+      if (!plan.revetted(x, z)) continue;
+      const B = plan.bridge; if (Math.hypot(x - B.cx, z - B.cz) < 9) continue;
+      const K = kit.at(x, z); const top = Math.max(ctx.heightAt(x - a.dz * side * 1.5, z + a.dx * side * 1.5), WATER_Y + 0.6);
+      K.wood.cyl([x, WATER_Y - 2.4, z], [x, top + 0.12, z], 0.13, 0.12, 5, [0.5, 0.44, 0.38]);
+      if (Math.round(s / 0.75) % 4 === 0) {
+        const s2 = Math.min(L.length, s + 3); const b2 = L.at(s2); const x2 = b2.x - b2.dz * side * (b2.w / 2 - 0.15), z2 = b2.z + b2.dx * side * (b2.w / 2 - 0.15);
+        for (const y of [WATER_Y - 0.6, WATER_Y + 0.1, top - 0.25]) K.wood.beam([x - a.dz * side * 0.1, y, z + a.dx * side * 0.1], [x2 - b2.dz * side * 0.1, y, z2 + b2.dx * side * 0.1], 0.14, 0.32, [0.48, 0.42, 0.36]);
+      }
+    }
+  }
+}

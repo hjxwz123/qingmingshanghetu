@@ -1,0 +1,63 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#888}canvas{display:block}</style></head><body>
+<script type="module">
+import * as THREE from '../js/three.js';
+import { humanLibrary, HUMAN_TYPES } from '../js/humans.js';
+import { animalLibrary, ANIMAL_TYPES, loadRBAnimals } from '../js/animals.js';
+import { genTree, makeTreeMaterials } from '../js/trees.js';
+import { cart, figureMaterial } from '../js/figures.js';
+import { generateTextures } from '../js/textures.js';
+const P = new URLSearchParams(location.search); const view = P.get('cam') || 'lineup'; const T = +(P.get('t') || 0.3);
+const r = new THREE.WebGLRenderer({ antialias: true }); r.setSize(innerWidth, innerHeight); r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap;
+r.toneMapping = THREE.ACESFilmicToneMapping; r.toneMappingExposure = 0.95; document.body.appendChild(r.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0.66, 0.7, 0.72);
+const cam = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.05, 200);
+const sun = new THREE.DirectionalLight(0xfff0dc, 2.8); sun.position.set(6, 9, 7); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); const sc = sun.shadow.camera; sc.left = sc.bottom = -8; sc.right = sc.top = 8; scene.add(sun);
+scene.add(new THREE.HemisphereLight(0x9fb0c8, 0x6b5e4c, 0.9));
+const g = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.MeshStandardMaterial({ color: 0x9a8a6c, roughness: 1 })); g.rotation.x = -Math.PI / 2; g.receiveShadow = true; scene.add(g);
+const uTime = { value: T };
+if (P.get('rb') !== '0') await loadRBAnimals('../assets/animals/');
+const H = humanLibrary(1, uTime), A = animalLibrary(1, uTime);
+const lin = (h) => { const c = new THREE.Color(h); return [c.r, c.g, c.b]; };
+function inst(geom, mat, items) {
+  const n = items.length; const m = new THREE.InstancedMesh(geom, mat, n);
+  const a1 = new Float32Array(n * 3), a2 = new Float32Array(n * 3), a3 = new Float32Array(n * 3), cl = new Float32Array(n * 4), mi = new Float32Array(n * 4);
+  items.forEach((it, i) => { const o = new THREE.Object3D(); o.position.set(...it.p); o.rotation.y = it.ry || 0; o.scale.setScalar(it.s || 1); o.updateMatrix(); m.setMatrixAt(i, o.matrix);
+    a1.set(it.c1, i * 3); a2.set(it.c2, i * 3); a3.set(it.c3, i * 3); const c = it.clip; cl.set([c.row, c.frames, it.phase || 0, 0], i * 4); mi.set([it.face || 0, it.tone || 1, 0.5, 0], i * 4); });
+  geom.setAttribute('iCol1', new THREE.InstancedBufferAttribute(a1, 3)); geom.setAttribute('iCol2', new THREE.InstancedBufferAttribute(a2, 3)); geom.setAttribute('iCol3', new THREE.InstancedBufferAttribute(a3, 3));
+  geom.setAttribute('iClip', new THREE.InstancedBufferAttribute(cl, 4)); geom.setAttribute('iMisc', new THREE.InstancedBufferAttribute(mi, 4));
+  m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false; m.customDepthMaterial = mat.userData.depth; scene.add(m); return m;
+}
+const C = H.clips; const lod = +(P.get('lod') || 0);
+if (view === 'lineup' || view === 'faces') {
+  const clips = ['walk', 'idle', 'walk', 'carry', 'idle', 'walk'];
+  HUMAN_TYPES.forEach((t, i) => inst(H.geoms[t][lod].clone(), H.material, [{ p: [(i - 2.5) * 0.9, 0, 0], ry: 0, c1: lin(['#5d6f86','#b8ab90','#e2dccd','#8a7a62','#6b5b48','#c98f84'][i]), c2: lin(['#3d3a36','#5c5345','#4a5466','#4a4642','#3d4652','#7f4a44'][i]), c3: lin(['#2b3442','#6e3b2c','#3b4a6a','#5a4a3a','#2a2a2a','#9fb19b'][i]), clip: C[P.get('clip') || clips[i]], phase: T + i * 0.13, face: [0, 7, 2, 1, 3, 4][i], tone: [1, 0.85, 1.02, 0.8, 0.9, 1.08][i] }]));
+  if (view === 'faces') { cam.position.set(-0.45, 1.62, 1.05); cam.lookAt(-0.45, 1.58, 0); }
+  else { cam.position.set(0, 1.2, 6.2); cam.lookAt(0, 0.9, 0); }
+} else if (view === 'poses') {
+  const names = ['sit', 'run', 'pull', 'bearer', 'pole', 'scull', 'wave', 'lean', 'talk'];
+  names.forEach((n, i) => inst(H.geoms[i % 2 ? 'man' : 'scholar'][0].clone(), H.material, [{ p: [(i - 4) * 0.95, 0, 0], ry: 0.5, c1: lin('#8a9aa6'), c2: lin('#4a4642'), c3: lin('#2b3442'), clip: C[n], phase: T, face: i % 8, tone: 1 }]));
+  cam.position.set(0, 1.6, 7.5); cam.lookAt(0, 0.8, 0);
+} else if (view === 'animals') {
+  const list = Object.keys(ANIMAL_TYPES);
+  list.forEach((t, i) => { const sp = ANIMAL_TYPES[t][0]; const S = A.species[sp]; const base = inst(A.geoms[t][lod].clone(), S.material, [{ p: [(i % 4 - 1.5) * 2.6, 0, Math.floor(i / 4) * -3.2], ry: 1.2, c1: lin({ donkey: '#7a6e64', horse: '#6b4a32', ox: '#9c7b52', camel: '#b89a70', pig: '#2a2624', dog: '#8a7458' }[sp]), c2: lin('#2a2420'), c3: lin('#c8b48a'), clip: S.bake.clips[P.get('clip') || 'walk'], phase: T + i * 0.2 }]); if (lod === 0 && P.get('fur') !== '0') for (const fm of S.fur || []) { const f = new THREE.InstancedMesh(base.geometry, fm, 1); f.instanceMatrix = base.instanceMatrix; f.frustumCulled = false; scene.add(f); } });
+  if (P.get('close') === 'ox') { cam.position.set(-1.2, 1.6, 0.6); cam.lookAt(-3.9, 0.9, -1.5); } else if (P.get('close')) { cam.position.set(-2.2, 1.5, 2.4); cam.lookAt(-3.4, 1.0, 0); } else { cam.position.set(1, 3.2, 8.5); cam.lookAt(0, 0.8, -1.5); }
+}
+if (view === 'carts') {
+  const fm = figureMaterial(uTime, false);
+  const rig = (kind, x, z, ry, c1, c2) => { const g = cart(kind); const m = new THREE.InstancedMesh(g, fm, 1); g.setAttribute('iCol1', new THREE.InstancedBufferAttribute(new Float32Array(lin(c1)), 3)); g.setAttribute('iCol2', new THREE.InstancedBufferAttribute(new Float32Array(lin(c2)), 3)); g.setAttribute('iAnim', new THREE.InstancedBufferAttribute(new Float32Array([0.4, 0, 0, 0]), 4)); const o = new THREE.Object3D(); o.position.set(x, 0, z); o.rotation.y = ry; o.updateMatrix(); m.setMatrixAt(0, o.matrix); m.castShadow = m.receiveShadow = true; scene.add(m); };
+  const beast = (t, x, z, ry, col) => { const sp = ANIMAL_TYPES[t][0]; const S = A.species[sp]; inst(A.geoms[t][0].clone(), S.material, [{ p: [x, 0, z], ry, c1: lin(col), c2: lin('#2a2420'), c3: lin('#c8b48a'), clip: S.bake.clips.walk, phase: T }]); };
+  rig('oxcart', -1.5, 0, Math.PI / 2, '#c8b48a', '#9a8a68'); beast('ox', -1.5 + 4.4, 0, Math.PI / 2, '#9c7b52'); beast('ox', -1.5 + 6.8, 0, Math.PI / 2, '#8a6a44');
+  rig('barrow', -2, 4.5, Math.PI / 2, '#c8b48a', '#b8a47a'); beast('donkey', 0.15, 4.5, Math.PI / 2, '#7a6e64');
+  inst(H.geoms.laborer[0].clone(), H.material, [{ p: [-3.85, 0, 4.5], ry: Math.PI / 2, c1: lin('#b8ab90'), c2: lin('#5c5345'), c3: lin('#6e3b2c'), clip: C.push, phase: T, face: 7, tone: 0.85 }]);
+  rig('sedan', 5, 4.5, Math.PI / 2, '#6b2a20', '#4a3a2a');
+  cam.position.set(P.get('close') ? 1 : 3, P.get('close') ? 2.4 : 4.2, P.get('close') ? 6.5 : 12); cam.lookAt(1.5, 0.8, 1.5);
+}
+if (view === 'trees') {
+  const T = generateTextures(1); const M = makeTreeMaterials(T, uTime, { value: sun.position.clone().normalize() }, { value: new THREE.Color(1, 0.93, 0.82) });
+  const list = [['willow', 28, -3.5, 0, 1.6], ['oldWillow', 45, 3.5, 0, 1.5], ['bare', 62, 0, -6, 1.5]];
+  for (const [type, seed, x, z, sc] of list) { const t = genTree(type, seed, P.get('lod') === '1'); for (const [g, m] of [[t.bark, M.bark], [t.fol, M[t.folKey]]]) { const mesh = new THREE.Mesh(g, m); mesh.position.set(x, 0, z); mesh.scale.setScalar(sc); mesh.castShadow = true; mesh.receiveShadow = true; if (m.userData.depth) mesh.customDepthMaterial = m.userData.depth; scene.add(mesh); } }
+  sc.left = sc.bottom = -14; sc.right = sc.top = 14; sun.shadow.camera.updateProjectionMatrix();
+  if (P.get('close')) { cam.position.set(2.2, 1.6, 3.2); cam.lookAt(3.4, 2.0, 0); } else { cam.position.set(0, 4.5, 17); cam.lookAt(0, 4.5, -1); }
+}
+r.render(scene, cam); window.__frames = 3;
+</script></body></html>

@@ -1,0 +1,193 @@
+<title>步入清明上河图</title>
+<meta name="description" content="点击北宋张择端《清明上河图》长卷的任意位置，走进对应的汴京三维场景，以第一或第三人称漫游。">
+<link rel="stylesheet" href="fonts/fonts.css">
+<style>
+/* Layout: a darkened gallery wall; the scroll is the only lit object. HUD stays small and light so the painting / scene leads. */
+:root {
+  --ink: #15120f; --ink2: #1e1a16; --paper: #ebe3d1; --dim: #a39884; --faint: rgba(235, 227, 209, 0.14); --seal: #b8432f; --mist: #e7e0d0;
+  --serif: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif; --brush: "Ma Shan Zheng", "KaiTi", "STKaiti", serif;
+  color-scheme: dark;
+}
+html, body { height: 100%; margin: 0; background: var(--ink); color: var(--paper); font-family: var(--serif); font-weight: 300; overflow: hidden; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; }
+button:focus-visible, .sv-reg:focus-visible { outline: 1px solid var(--paper); outline-offset: 3px; }
+
+/* ---------------- scroll view */
+#sv { position: fixed; inset: 0; display: grid; grid-template-rows: auto 1fr auto; grid-template-columns: minmax(0, 1fr); padding-block: max(18px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-bottom, 0px));
+  background: radial-gradient(120% 80% at 50% 48%, #221d18 0%, var(--ink) 60%, #0e0c0a 100%); }
+.sv-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; padding-left: max(22px, env(safe-area-inset-left, 0px)); padding-right: max(22px, env(safe-area-inset-right, 0px)); }
+.sv-title { display: flex; gap: 14px; align-items: flex-start; }
+.seal { width: 26px; height: 26px; border: 1.5px solid var(--seal); color: var(--seal); font-family: var(--brush); font-size: 11px; line-height: 11px; display: grid; place-items: center; padding: 1px; border-radius: 2px; letter-spacing: 0; flex: none; margin-top: 3px; }
+.sv-title h1 { margin: 0; font-weight: 300; font-size: 21px; letter-spacing: 0.55em; line-height: 1.3; }
+.sv-title p { margin: 6px 0 0; font-size: 11.5px; color: var(--dim); letter-spacing: 0.12em; line-height: 1.7; }
+.sv-how { text-align: right; font-size: 12px; color: var(--dim); letter-spacing: 0.1em; line-height: 1.9; }
+.sv-how b { color: var(--paper); font-weight: 400; }
+.sv-mid { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 16px; min-height: 0; min-width: 0; }
+.sv-frame { position: relative; padding: 9px 0; background: linear-gradient(#cfc4ab, #d8cdb5 30%, #cbbfa5); box-shadow: 0 30px 80px rgba(0,0,0,0.55), 0 0 0 1px rgba(0,0,0,0.4); }
+.sv-frame::before, .sv-frame::after { content: ""; position: absolute; left: 0; right: 0; height: 9px; background: repeating-linear-gradient(90deg, rgba(120,100,70,0.12) 0 2px, transparent 2px 7px); }
+.sv-frame::before { top: 0; } .sv-frame::after { bottom: 0; }
+.sv-stage { height: clamp(200px, 54vh, 740px); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; cursor: crosshair; touch-action: pan-x; position: relative; background: #8a7552; }
+.sv-stage::-webkit-scrollbar { display: none; }
+#sv.dragging .sv-stage { cursor: grabbing; }
+.sv-track { position: relative; height: 100%; background: url(assets/scroll_lo.jpg) center/100% 100% no-repeat; user-select: none; -webkit-user-select: none; }
+.sv-tile { position: absolute; top: 0; height: 100%; opacity: 0; transition: opacity 0.8s ease; pointer-events: none; }
+.sv-tile.on { opacity: 1; }
+.sv-ring { position: absolute; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%; border: 1px solid rgba(255, 248, 230, 0.9); box-shadow: 0 0 0 1px rgba(0,0,0,0.35), inset 0 0 0 1px rgba(0,0,0,0.25); pointer-events: none; }
+.sv-ring::after { content: ""; position: absolute; left: 50%; top: 50%; width: 3px; height: 3px; margin: -1.5px; border-radius: 50%; background: #fff8e6; }
+.sv-marker { position: absolute; width: 12px; height: 12px; margin: -6px; border-radius: 50%; background: var(--seal); box-shadow: 0 0 0 4px rgba(184,67,47,0.25); pointer-events: none; animation: pulse 2.2s ease-in-out infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 10px rgba(184,67,47,0); } }
+.sv-card { position: fixed; left: 0; top: 0; width: 190px; padding: 10px 12px; background: rgba(21,18,15,0.86); border: 1px solid var(--faint); backdrop-filter: blur(6px); pointer-events: none; z-index: 5; }
+.sv-card .n { font-size: 15px; letter-spacing: 0.25em; }
+.sv-card .d { font-size: 11px; color: var(--dim); margin-top: 4px; letter-spacing: 0.08em; }
+.sv-card .e { font-size: 11px; color: var(--paper); margin-top: 6px; opacity: 0.8; letter-spacing: 0.1em; }
+#sv-region { padding-left: max(22px, env(safe-area-inset-left, 0px)); padding-right: max(22px, env(safe-area-inset-right, 0px)); min-height: 5.2em; }
+#sv-region .n { font-size: 15px; letter-spacing: 0.35em; }
+#sv-region .s { font-size: 11px; color: var(--dim); letter-spacing: 0.15em; margin-left: 10px; }
+#sv-region .x { margin: 8px 0 0; font-size: 12.5px; line-height: 1.95; color: #cbbfa9; letter-spacing: 0.06em; max-width: 46em; }
+.sv-foot { padding-left: max(22px, env(safe-area-inset-left, 0px)); padding-right: max(22px, env(safe-area-inset-right, 0px)); }
+.sv-over { position: relative; height: 34px; background: url(assets/scroll_lo.jpg) center/100% 100% no-repeat; cursor: pointer; opacity: 0.85; touch-action: none; }
+.sv-win { position: absolute; top: -3px; bottom: -3px; border: 1px solid rgba(255,248,230,0.85); box-shadow: 0 0 0 9999px rgba(10,8,6,0.35); pointer-events: none; }
+.sv-over-wrap { position: relative; overflow: hidden; padding-top: 22px; }
+.sv-regions { position: absolute; left: 0; right: 0; top: 0; height: 20px; }
+.sv-reg { position: absolute; transform: translateX(-50%); background: none; border: 0; padding: 0 2px; font-size: 11px; color: var(--dim); letter-spacing: 0.12em; cursor: pointer; white-space: nowrap; }
+.sv-reg:hover { color: var(--paper); }
+.sv-dir { display: flex; justify-content: space-between; font-size: 10.5px; color: #7d7364; margin-top: 6px; letter-spacing: 0.15em; }
+#load { position: fixed; right: max(22px, env(safe-area-inset-right, 0px)); top: max(66px, calc(env(safe-area-inset-top, 0px) + 66px)); width: 170px; font-size: 10.5px; color: var(--dim); letter-spacing: 0.12em; text-align: right; z-index: 6; transition: opacity 0.8s; pointer-events: none; }
+#load i { display: block; height: 1px; background: var(--paper); width: 0; margin-bottom: 6px; transition: width 0.3s; opacity: 0.7; }
+#load.done { opacity: 0; }
+#sv.leaving .sv-track { transform-origin: var(--zx) var(--zy); transform: scale(2.6); filter: blur(1.5px); transition: transform 1s cubic-bezier(.6,0,.4,1), filter 1s; }
+
+/* ---------------- world HUD */
+#world { position: fixed; inset: 0; }
+#gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+.hud { position: absolute; z-index: 3; pointer-events: none; text-shadow: 0 1px 8px rgba(0,0,0,0.45); }
+#place { left: max(16px, env(safe-area-inset-left, 0px)); top: max(14px, env(safe-area-inset-top, 0px)); width: min(310px, 70vw); padding: 12px 14px 12px; background: linear-gradient(rgba(20,17,14,0.5), rgba(20,17,14,0.3)); backdrop-filter: blur(5px); border-left: 1px solid rgba(235,227,209,0.4); opacity: 0; transform: translateY(-6px); transition: opacity 1s, transform 1s; }
+#place.show { opacity: 1; transform: none; }
+#place .n { font-size: 19px; letter-spacing: 0.4em; font-weight: 400; }
+#place .s { font-size: 11px; letter-spacing: 0.18em; opacity: 0.85; margin-top: 5px; }
+#place .x { font-size: 12px; line-height: 1.9; margin-top: 9px; opacity: 0.88; letter-spacing: 0.05em; }
+.btns { right: max(16px, env(safe-area-inset-right, 0px)); top: max(16px, env(safe-area-inset-top, 0px)); display: flex; gap: 8px; pointer-events: auto; flex-wrap: wrap; justify-content: flex-end; max-width: 60vw; }
+.btns button { background: rgba(20,17,14,0.5); border: 1px solid rgba(235,227,209,0.28); padding: 7px 12px; font-size: 12px; letter-spacing: 0.15em; cursor: pointer; backdrop-filter: blur(4px); font-weight: 300; }
+.btns button:hover { background: rgba(20,17,14,0.75); border-color: rgba(235,227,209,0.6); }
+.btns button.on { background: rgba(184,67,47,0.55); border-color: rgba(235,227,209,0.6); }
+.btns button.off { opacity: 0.55; text-decoration: line-through; text-decoration-thickness: 1px; }
+#mini { left: 50%; transform: translateX(-50%); bottom: max(16px, env(safe-area-inset-bottom, 0px)); width: min(900px, calc(100vw - 32px)); height: 54px; background: url(assets/scroll_lo.jpg) center/100% 100% no-repeat, #8a7552; pointer-events: auto; cursor: pointer; border: 1px solid rgba(235,227,209,0.55); outline: 4px solid rgba(20,17,14,0.55); box-shadow: 0 6px 24px rgba(0,0,0,0.5); text-shadow: none; }
+#mini .lab { position: absolute; left: 0; top: -20px; font-size: 11px; letter-spacing: 0.25em; color: var(--paper); text-shadow: 0 1px 6px rgba(0,0,0,0.7); }
+#mini .dot { position: absolute; width: 9px; height: 9px; margin: -4.5px; border-radius: 50%; background: var(--seal); box-shadow: 0 0 0 2px rgba(255,248,230,0.85); }
+#mini .fov { position: absolute; left: 50%; top: 50%; width: 0; height: 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-bottom: 16px solid rgba(255,248,230,0.45); transform-origin: 50% 100%; margin: -16px 0 0 -7px; }
+#mini .dot .fov { transform-origin: 7px 16px; }
+#hint { left: max(20px, env(safe-area-inset-left, 0px)); bottom: max(66px, calc(env(safe-area-inset-bottom, 0px) + 66px)); font-size: 11.5px; letter-spacing: 0.12em; line-height: 2; opacity: 0; transition: opacity 1s; }
+#hint.show { opacity: 0.9; }
+#hint kbd { font-family: inherit; border: 1px solid rgba(235,227,209,0.4); padding: 0 5px; margin-right: 4px; font-size: 10.5px; }
+#clock { right: max(16px, env(safe-area-inset-right, 0px)); top: calc(max(16px, env(safe-area-inset-top, 0px)) + 42px); display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: rgba(20,17,14,0.42); border: 1px solid rgba(235,227,209,0.22); backdrop-filter: blur(4px); pointer-events: auto; font-weight: 300; }
+#clock .sc { font-size: 13px; letter-spacing: 0.3em; }
+#clock .t { font-size: 11px; letter-spacing: 0.12em; opacity: 0.75; font-variant-numeric: tabular-nums; }
+#clock .spd { background: none; border: 1px solid rgba(235,227,209,0.3); padding: 2px 8px; font-size: 11px; letter-spacing: 0.15em; cursor: pointer; font-weight: 300; }
+#clock input { width: 110px; accent-color: #b8432f; height: 14px; }
+#prompt { left: 50%; top: 64%; transform: translateX(-50%); pointer-events: auto; cursor: pointer; font-size: 12px; letter-spacing: 0.22em; padding: 6px 14px; background: rgba(20,17,14,0.45); border: 1px solid rgba(235,227,209,0.3); backdrop-filter: blur(4px); font-weight: 300; }
+#prompt kbd { font-family: inherit; border: 1px solid rgba(235,227,209,0.5); padding: 0 5px; margin-right: 6px; font-size: 11px; }
+#talk { left: 50%; bottom: max(70px, calc(env(safe-area-inset-bottom, 0px) + 70px)); transform: translateX(-50%); width: min(560px, calc(100vw - 32px)); padding: 14px 18px 12px; background: linear-gradient(rgba(20,17,14,0.72), rgba(20,17,14,0.6)); border-top: 1px solid rgba(235,227,209,0.45); backdrop-filter: blur(6px); pointer-events: auto; font-weight: 300; }
+#talk .who { font-size: 12px; letter-spacing: 0.3em; opacity: 0.75; }
+#talk .say { font-size: 14px; line-height: 1.9; letter-spacing: 0.06em; margin-top: 6px; }
+#talk .opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#talk .opts button { background: rgba(235,227,209,0.08); border: 1px solid rgba(235,227,209,0.32); padding: 5px 12px; font-size: 12px; letter-spacing: 0.12em; cursor: pointer; font-weight: 300; }
+#talk .opts button:hover, #talk .opts button:focus-visible { background: rgba(184,67,47,0.45); border-color: rgba(235,227,209,0.6); }
+#talk .opts button[disabled] { opacity: 0.4; cursor: default; }
+#purse { right: max(16px, env(safe-area-inset-right, 0px)); bottom: max(62px, calc(env(safe-area-inset-bottom, 0px) + 62px)); font-size: 12px; letter-spacing: 0.15em; text-align: right; line-height: 1.8; font-weight: 300; opacity: 0.9; }
+#purse .c { font-size: 14px; font-variant-numeric: tabular-nums; }
+#purse .bag { display: block; font-size: 11px; opacity: 0.75; max-width: 220px; }
+#toast { left: 50%; top: 30%; transform: translateX(-50%); font-size: 13px; letter-spacing: 0.2em; opacity: 0; transition: opacity 0.5s; }
+#toast.show { opacity: 0.95; }
+#lockhint { left: 50%; top: 58%; transform: translate(-50%, 0); pointer-events: auto; cursor: pointer; background: rgba(20,17,14,0.45); border: 1px solid rgba(235,227,209,0.35); padding: 8px 16px; font-size: 12px; letter-spacing: 0.25em; backdrop-filter: blur(4px); }
+.cross { left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px; border-radius: 50%; background: rgba(255,248,230,0.75); opacity: 0; }
+#world.locked .cross { opacity: 1; }
+#joy { position: absolute; left: 0; top: 0; width: 100px; height: 100px; border-radius: 50%; border: 1px solid rgba(235,227,209,0.4); z-index: 4; pointer-events: none; }
+#joy i { position: absolute; left: 35px; top: 35px; width: 30px; height: 30px; border-radius: 50%; background: rgba(235,227,209,0.35); }
+#error { position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%); background: var(--ink2); border: 1px solid var(--seal); padding: 16px 20px; font-size: 13px; z-index: 20; max-width: 80vw; }
+
+/* ---------------- mist transition */
+#mist { position: fixed; inset: 0; z-index: 10; background: radial-gradient(120% 90% at 50% 50%, #efe9dc, var(--mist) 60%, #d9d0bd); opacity: 0; pointer-events: none; transition: opacity 0.9s ease; display: grid; place-items: center; }
+#mist.on { opacity: 1; pointer-events: auto; }
+#mist.quick { transition-duration: 0.28s; }
+#mist .t { color: #5b5244; font-size: 12px; letter-spacing: 0.3em; text-shadow: none; }
+
+@media (max-width: 720px) {
+  .sv-how { display: none; }
+  .sv-title h1 { font-size: 18px; letter-spacing: 0.4em; }
+  #sv-region .x { display: none; }
+  .sv-reg { font-size: 10px; letter-spacing: 0.02em; }
+  #place .x { display: none; }
+  #hint { display: none; }
+  #clock { top: auto; right: auto; left: 50%; transform: translateX(-50%); bottom: max(62px, calc(env(safe-area-inset-bottom, 0px) + 62px)); gap: 6px; } #clock input { width: 70px; }
+  #purse { bottom: max(108px, calc(env(safe-area-inset-bottom, 0px) + 108px)); }
+  .sv-regions { display: none; }
+  .sv-over-wrap { padding-top: 0; }
+  #load { left: 0; right: 0; top: 0; width: auto; }
+  #load span { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { #sv.leaving .sv-track { transition: none; transform: none; } #place, #mist { transition-duration: 0.2s; } }
+</style>
+
+<div id="sv">
+  <header class="sv-head">
+    <div class="sv-title">
+      <div class="seal" aria-hidden="true">入画</div>
+      <div>
+        <h1>清明上河图</h1>
+        <p>北宋 · 张择端 · 绢本设色 · 纵 24.8 厘米 横 528.7 厘米 · 北京故宫博物院藏</p>
+      </div>
+    </div>
+    <div class="sv-how">点击画中任意一处，<b>走进那一刻的汴京</b><br>滚轮或拖动展卷 · 自右向左读</div>
+  </header>
+  <div class="sv-mid">
+    <div class="sv-frame">
+      <div class="sv-stage" tabindex="0" aria-label="清明上河图长卷，点击任意位置进入场景">
+        <div class="sv-track">
+          <div class="sv-ring" hidden></div>
+          <div class="sv-marker" hidden></div>
+        </div>
+      </div>
+    </div>
+    <div id="sv-region"><span class="n"></span><span class="s"></span><p class="x"></p></div>
+  </div>
+  <footer class="sv-foot">
+    <div class="sv-over-wrap">
+      <div class="sv-regions"></div>
+      <div class="sv-over"><div class="sv-win"></div></div>
+    </div>
+    <div class="sv-dir"><span>卷尾 · 城内</span><span>← 展卷方向</span><span>卷首 · 郊野</span></div>
+  </footer>
+  <div class="sv-card" hidden><div class="n"></div><div class="d"></div><div class="e">点击入画</div></div>
+</div>
+
+<div id="world" hidden>
+  <canvas id="gl"></canvas>
+  <div class="hud" id="place"><div class="n"></div><div class="s"></div><div class="x"></div></div>
+  <div class="hud btns">
+    <button type="button" id="b-back" title="返回长卷 (M)">长卷</button>
+    <button type="button" id="b-view" title="切换视角 (V)">第一人称</button>
+    <button type="button" id="b-sound" title="环境声">声</button>
+    <button type="button" id="b-q" title="画质">画质</button>
+    <button type="button" id="b-fly" title="飞行 (双击空格)">飞行</button>
+    <button type="button" id="b-map" title="长卷导航图 (N)：点击图上任意处瞬移">地图</button>
+    <button type="button" id="b-music" title="古筝配乐">乐</button>
+  </div>
+  <div class="hud" id="mini" hidden title="点击长卷缩略图，瞬移到对应位置"><span class="lab">长卷导航 · 点击瞬移</span><div class="dot"><div class="fov"></div></div></div>
+  <div class="hud" id="hint"><kbd>W A S D</kbd>行走 <kbd>Shift</kbd>疾行 <kbd>鼠标</kbd>环顾 <kbd>空格</kbd>跳<br><kbd>V</kbd>第一 / 第三人称 <kbd>M</kbd>返回长卷 <kbd>H</kbd>说明<br><kbd>E</kbd>交谈 · 买卖 · 坐下 <kbd>T</kbd>时间流速 <kbd>[ ]</kbd>调时刻 <kbd>L</kbd>灯笼<br><kbd>双击空格</kbd>飞行：空格升 · Shift 降 · 按住 R 加速，再双击空格落地</div>
+  <div class="hud" id="clock"><span class="sc">辰时</span><span class="t">09:00</span><button class="spd" type="button" title="时间流速 (T)；[ 与 ] 调整时刻">慢</button><input type="range" min="0" max="23.95" step="0.05" value="9" aria-label="时刻"></div>
+  <div class="hud" id="prompt" hidden></div>
+  <div class="hud" id="talk" hidden><div class="who"></div><div class="say"></div><div class="opts"></div></div>
+  <div class="hud" id="purse"><span class="c">300</span> 文<span class="bag"></span></div>
+  <div class="hud" id="toast"></div>
+  <div class="hud" id="lockhint" hidden>点击画面 · 开始漫游</div>
+  <div class="hud cross"></div>
+  <div id="joy" hidden><i></i></div>
+</div>
+
+<div id="mist"><div class="t"></div></div>
+<div id="load"><i></i><span>正在营造汴京</span></div>
+<div id="error" hidden></div>
+
+<script type="module" src="js/main.js"></script>
