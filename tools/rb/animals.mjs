@@ -101,12 +101,14 @@ for (const [sp, S] of Object.entries(SPECIES)) {
     for (let j = 0; j < NZ; j++) for (let i = 0; i < NA; i++) { const a = base + j * (NA + 1) + i, b = a + 1, c = a + NA + 2, d = a + NA + 1; out.I.push(a, b, c, a, c, d, a, c, b, a, d, c); }
   };
   const tex = `${sp}`;
+  let hasNormal;
   { // textures: colour 1024 jpg, normals from the bump map
     const dir = `${SRC}/${S.model}/Textures`; const files = fs.readdirSync(dir); const fc = files.find((f) => /color/.test(f)), fb = files.find((f) => /bump/.test(f));
     const tc = readTGA(`${dir}/${fc}`); await sharp(tc.data, { raw: { width: tc.width, height: tc.height, channels: tc.channels } }).resize(1024, 1024).removeAlpha().jpeg({ quality: 86, mozjpeg: true }).toFile(`${OUT}/${tex}_d.jpg`);
+    hasNormal = Boolean(fb);
     if (fb) { const tb = readTGA(`${dir}/${fb}`); const gray = await sharp(tb.data, { raw: { width: tb.width, height: tb.height, channels: tb.channels } }).resize(1024, 1024).greyscale().raw().toBuffer(); await sharp(heightToNormal(gray, 1024, 1024, 3.5), { raw: { width: 1024, height: 1024, channels: 3 } }).jpeg({ quality: 88, mozjpeg: true }).toFile(`${OUT}/${tex}_n.jpg`); }
   }
-  meta.species[sp] = { rig, tex, withers: S.withers, back: +backAt(BJ[spineB].z).toFixed(3), flip };
+  meta.species[sp] = { rig, tex, ...(hasNormal ? {} : { hasNormal }), withers: S.withers, back: +backAt(BJ[spineB].z).toFixed(3), flip };
   for (const [type, [s2, load]] of Object.entries(TYPES)) {
     if (s2 !== sp) continue;
     const out = { P: OP.slice(), N: ON.slice(), UV: OUV.slice(), BI: OBI.slice(), BW: OBW.slice(), M: OM.slice(), I: I.slice() };

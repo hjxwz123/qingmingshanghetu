@@ -180,6 +180,33 @@ diffuseColor.rgb *= gcol;`)
 }
 
 // ---------------------------------------------------------------- water with planar reflection
+// Pack depth from the carved bank and the channel tangent in a small linear
+// texture. The same field covers the side streams and the city ditch.
+function channelMap(plan) {
+  const step = 3, width = Math.ceil((WORLD.x1-WORLD.x0)/step), height = Math.ceil((WORLD.z1-WORLD.z0)/step);
+  const data = new Uint8Array(width*height*4);
+  const lines = [plan.riverLine,...plan.streams.map(s=>s.line)];
+  for (let j=0; j<height; j++) for (let i=0; i<width; i++) {
+    const x = WORLD.x0+(i+0.5)*(WORLD.x1-WORLD.x0)/width;
+    const z = WORLD.z0+(j+0.5)*(WORLD.z1-WORLD.z0)/height;
+    const depth = Math.max(0,-plan.water.sample(x,z));
+    let dx=1, dz=0;
+    if (depth>0) {
+      let best=Infinity;
+      for (const line of lines) {
+        const n=line.nearest(x,z), a=line.at(n.s), edge=n.d-a.w/2;
+        if (edge<best) { best=edge; dx=a.dx; dz=a.dz; }
+      }
+    }
+    const k=(i+j*width)*4;
+    data[k]=Math.round(255*Math.min(1,depth/18)); data[k+1]=Math.round(127.5*(dx+1));
+    data[k+2]=Math.round(127.5*(dz+1)); data[k+3]=255;
+  }
+  const texture = new THREE.DataTexture(data,width,height);
+  texture.magFilter=texture.minFilter=THREE.LinearFilter; texture.needsUpdate=true;
+  return texture;
+}
+
 export class Water {
   constructor(renderer, scene, plan, sun, opts = {}) {
     this.renderer = renderer; this.scene = scene; this.enabled = opts.reflect !== false;
@@ -188,26 +215,52 @@ export class Water {
     this.rt = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, samples: 0 });
     this.mirror = new THREE.PerspectiveCamera();
     this.texMat = new THREE.Matrix4();
-    const uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
+    const uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, THREE.UniformsLib.lights, {
       tRefl: { value: null }, texMat: { value: new THREE.Matrix4() }, time: { value: 0 },
       sunDir: { value: new THREE.Vector3(0, 1, 0) }, sunColor: { value: new THREE.Color(1, 1, 1) },
-      deep: { value: new THREE.Color(0x2c2a1c) }, shallow: { value: new THREE.Color(0x58553a) },
+      deep: { value: new THREE.Color(0x354b44) }, shallow: { value: new THREE.Color(0x646e56) },
+      channel: { value: null }, wakes: { value: [] }, wakeActivity: { value: 1 }, keyStrength: { value: 1 },
       skyTop: { value: new THREE.Color(0x8aa0b8) }, skyHor: { value: new THREE.Color(0xc8ccc4) }, useRefl: { value: this.enabled ? 1 : 0 }, amb: { value: 1.0 },
     }]);
-    this.material = new THREE.ShaderMaterial({ uniforms, fog: true, vertexShader: WATER_VS, fragmentShader: WATER_FS });
+    uniforms.channel.value = channelMap(plan);
+    uniforms.wakes.value = Array.from({length:4},()=>new THREE.Vector4(0,0,0,0));
+    this.material = new THREE.ShaderMaterial({ uniforms, lights: true, fog: true, vertexShader: WATER_VS, fragmentShader: WATER_FS });
     this.material.uniforms.tRefl.value = this.rt.texture;
     this.meshes = [];
     const mk = (x0, x1, z0, z1) => {
       const g = new THREE.PlaneGeometry(x1 - x0, z1 - z0, 1, 1); g.rotateX(-Math.PI / 2); g.translate((x0 + x1) / 2, WATER_Y, (z0 + z1) / 2);
-      const m = new THREE.Mesh(g, this.material); m.receiveShadow = false; m.matrixAutoUpdate = false; m.layers.set(0); scene.add(m); this.meshes.push(m);
+      const m = new THREE.Mesh(g, this.material); m.receiveShadow = true; m.matrixAutoUpdate = false; m.layers.set(0); scene.add(m); this.meshes.push(m);
     };
     mk(-140, 520, -300, 300); mk(-232, -208, 8, 300);
+    this.channelBounds = [];
+    for (const line of [plan.riverLine,...plan.streams.map(stream=>stream.line)]) {
+      for (let d=0; d<line.length; d+=24) {
+        const a=line.at(d), b=line.at(Math.min(d+24,line.length)), pad=Math.max(a.w,b.w)/2+2;
+        this.channelBounds.push(new THREE.Box3(
+          new THREE.Vector3(Math.min(a.x,b.x)-pad,WATER_Y-0.1,Math.min(a.z,b.z)-pad),
+          new THREE.Vector3(Math.max(a.x,b.x)+pad,WATER_Y+0.1,Math.max(a.z,b.z)+pad)));
+      }
+    }
+    this.frustum = new THREE.Frustum(); this.viewProjection = new THREE.Matrix4();
     this.plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -WATER_Y);
     this._v = { cw: new THREE.Vector3(), rot: new THREE.Matrix4(), look: new THREE.Vector3(), view: new THREE.Vector3(), target: new THREE.Vector3(), mw: new THREE.Vector3(0, WATER_Y, 0), n: new THREE.Vector3(0, 1, 0), clip: new THREE.Vector4(), q: new THREE.Vector4(), pl: new THREE.Plane() };
   }
   setSize(w, h) { this.rt.setSize(Math.max(64, Math.round(w * this.scale)), Math.max(64, Math.round(h * this.scale))); }
-  update(camera, time, sunDir, sunColor) {
+  update(camera, time, sunDir, sunColor, boats) {
+    if (!this.movingBoats) this.movingBoats = boats.items.filter(g=>g.userData.spec.move);
+    this.movingBoats.sort((a,b)=>a.position.distanceToSquared(camera.position)-b.position.distanceToSquared(camera.position));
+    const wakes = this.material.uniforms.wakes.value;
+    for (let i=0; i<wakes.length; i++) {
+      const boat=this.movingBoats[i];
+      if (!boat || boat.userData.travel>=boat.userData.reach || boat.position.distanceToSquared(camera.position)>160*160) { wakes[i].set(0,0,0,0); continue; }
+      const len=boat.userData.spec.len;
+      wakes[i].set(boat.position.x,boat.position.z,len*Math.sin(boat.rotation.y),len*Math.cos(boat.rotation.y));
+    }
     const u = this.material.uniforms; u.time.value = time; u.sunDir.value.copy(sunDir); u.sunColor.value.copy(sunColor);
+    if (this.enabled) {
+      this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
+      this.enabled=this.channelBounds.some(box=>this.frustum.intersectsBox(box) && box.distanceToPoint(camera.position)<145);
+    }
     if (!this.enabled) { u.useRefl.value = 0; return; }
     u.useRefl.value = 1;
     const V = this._v; const cam = camera; const mirror = this.mirror;
@@ -244,9 +297,14 @@ export class Water {
 const WATER_VS = /* glsl */`
 uniform mat4 texMat;
 varying vec4 vUvR; varying vec3 vWPos;
+#include <common>
+#include <shadowmap_pars_vertex>
 #include <fog_pars_vertex>
 void main(){
   vec4 wp = modelMatrix * vec4(position, 1.0);
+  vec4 worldPosition = wp;
+  vec3 transformedNormal = normalize(viewMatrix[1].xyz);
+  #include <shadowmap_vertex>
   vWPos = wp.xyz; vUvR = texMat * wp;
   vec4 mvPosition = viewMatrix * wp;
   gl_Position = projectionMatrix * mvPosition;
@@ -258,43 +316,79 @@ uniform vec3 skyTop; uniform vec3 skyHor; uniform float useRefl; uniform float a
 varying vec4 vUvR; varying vec3 vWPos;
 #include <common>
 #include <fog_pars_fragment>
-float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*(3.0-2.0*f);
-  return mix(mix(hash(i), hash(i+vec2(1,0)), u.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), u.x), u.y); }
-float hgt(vec2 p){
-  float t = time;
-  float h = 0.0;
-  h += sin(dot(p, vec2(0.36, 0.12)) * 1.0 - t * 1.1) * 0.050;
-  h += sin(dot(p, vec2(-0.20, 0.41)) * 1.3 - t * 1.4) * 0.035;
-  h += sin(dot(p, vec2(0.71, -0.33)) * 1.1 - t * 1.9) * 0.022;
-  h += sin(dot(p, vec2(1.3, 0.9)) * 1.0 - t * 2.6) * 0.012;
-  h += sin(dot(p, vec2(-1.7, 1.1)) * 1.0 - t * 3.1) * 0.009;
-  h += (vnoise(p * 0.9 + vec2(t * 0.35, t * 0.12)) - 0.5) * 0.10;
-  h += (vnoise(p * 2.7 - vec2(t * 0.25, -t * 0.4)) - 0.5) * 0.04;
-  return h;
+#include <packing>
+#include <shadowmap_pars_fragment>
+#include <lights_pars_begin>
+#include <shadowmask_pars_fragment>
+uniform sampler2D channel; uniform vec4 wakes[4]; uniform float keyStrength, wakeActivity;
+
+// Sum wave slopes analytically. Filter sub-pixel crests before they reach
+// the normal so that the sun path fades into the distance without shimmer.
+vec2 wave(vec2 p, vec2 k, float speed, float amp) {
+  float phase = dot(p,k)-time*speed;
+  return k*(amp*cos(phase)*(1.0-smoothstep(0.65,2.6,fwidth(phase))));
 }
 void main(){
   vec2 p = vWPos.xz;
-  float e = 0.08;
-  float h0 = hgt(p);
-  vec3 N = normalize(vec3((h0 - hgt(p + vec2(e, 0.0))) / e, 1.0, (h0 - hgt(p + vec2(0.0, e))) / e));
-  vec3 V = normalize(cameraPosition - vWPos);
-  float dist = length(cameraPosition - vWPos);
-  N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(40.0, 260.0, dist) * 0.7));
-  float ndv = max(dot(N, V), 0.0);
-  float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-  vec3 R = reflect(-V, N);
-  vec3 sky = mix(skyHor, skyTop, clamp(R.y * 1.6, 0.0, 1.0));
-  vec3 refl = sky;
-  if (useRefl > 0.5) {
-    vec2 uv = vUvR.xy / vUvR.w + N.xz * 0.035;
-    refl = texture2D(tRefl, uv).rgb;
+  vec2 uvBank = (p-vec2(${WORLD.x0.toFixed(1)},${WORLD.z0.toFixed(1)}))/vec2(${(WORLD.x1-WORLD.x0).toFixed(1)},${(WORLD.z1-WORLD.z0).toFixed(1)});
+  vec3 bed = texture2D(channel,uvBank).rgb;
+  if (any(lessThan(uvBank,vec2(0.0))) || any(greaterThan(uvBank,vec2(1.0)))) bed=vec3(0.9,0.65,0.96);
+  vec2 flow = normalize(bed.gb*2.0-1.0+vec2(0.0001));
+  vec2 crossFlow=vec2(-flow.y,flow.x);
+  vec2 q=vec2(dot(p,flow),dot(p,crossFlow));
+  float bend=1.1*sin(p.x*0.21+p.y*0.19-time*0.24)+0.72*sin(p.y*0.31-p.x*0.23-time*0.15);
+  q+=vec2(bend,bend*0.54);
+  vec2 slope=wave(q,vec2(0.85,1.5),0.82,0.025)+wave(q,vec2(2.13,-1.32),1.25,0.017)
+    +wave(q,vec2(3.84,2.69),2.3,0.008)+wave(q,vec2(6.72,-3.20),3.14,0.007)
+    +wave(q+0.23*sin(q.yx),vec2(9.7,4.25),4.3,0.004);
+  vec2 gradient=(flow*slope.x+crossFlow*slope.y)*(0.55+0.45*bed.r);
+  float foam=0.0;
+  for (int i=0; i<4; i++) {
+    vec4 hull=wakes[i]; float len=length(hull.zw);
+    if (len<1.0) continue;
+    vec2 offset=p-hull.xy, heading=hull.zw/len, side=vec2(-heading.y,heading.x);
+    float astern=-dot(offset,heading), across=dot(offset,side);
+    float trail=astern+len*0.40;
+    float reach=len*1.2;
+    float band=abs(across)-(min(trail,len*0.65)*0.18+trail*0.16+0.22);
+    float envelope=wakeActivity*exp(-abs(band)*1.6)*smoothstep(0.0,1.6,trail)*(1.0-smoothstep(len*0.3,reach,trail));
+    float phase=band*6.2+sin(trail*0.6-time*0.65)*0.33;
+    gradient+=side*sign(across)*cos(phase)*envelope*0.09;
+    foam+=envelope*pow(0.5+0.5*cos(phase),5.0)*0.11;
   }
-  float sunDiff = max(sunDir.y, 0.0) * 0.5 + 0.5;
-  vec3 body = mix(deep, shallow, 0.35 + 0.3 * vnoise(p * 0.05)) * (0.35 + 0.65 * sunDiff) * amb;
-  vec3 H = normalize(sunDir + V);
-  float spec = pow(max(dot(N, H), 0.0), 320.0) * 3.5;
-  vec3 col = mix(body, refl, clamp(fres * 0.92, 0.0, 1.0)) + sunColor * spec;
+  vec3 V=normalize(cameraPosition-vWPos);
+  vec3 N=normalize(vec3(-gradient.x,1.0,-gradient.y));
+  float facing=clamp(dot(N,V),0.0,1.0);
+  float fres=0.032+0.93*pow(1.0-facing,4.1);
+  vec3 R=reflect(-V,N);
+  vec3 sky=mix(skyHor,skyTop,clamp(R.y*1.6,0.0,1.0));
+  vec3 refl=sky;
+  if (useRefl>0.5) {
+    vec2 screenNormal=mat2(viewMatrix[0].xy,viewMatrix[2].xy)*N.xz;
+    vec2 uv=vUvR.xy/vUvR.w + screenNormal*(0.041+0.030*facing);
+    vec2 fade=smoothstep(vec2(0.0),vec2(0.025),uv)*(1.0-smoothstep(vec2(0.975),vec2(1.0),uv));
+    refl=mix(sky,texture2D(tRefl,clamp(uv,0.002,0.998)).rgb,fade.x*fade.y);
+  }
+  float shadow=getShadowMask();
+  vec3 body=mix(shallow,deep,smoothstep(0.0,0.75,bed.r))*(0.73+0.27*sunDir.y)*amb;
+  body*=mix(0.50,1.0,shadow);
+  vec3 H=normalize(sunDir+V);
+  float nh=max(dot(N,H),0.0);
+  float spec=pow(nh,390.0)*0.62+pow(nh,2900.0)*2.1;
+  vec3 col=mix(body,refl,fres)+sunColor*keyStrength*shadow*spec + foam*amb*vec3(0.7,0.74,0.66);
+  #if NUM_POINT_LIGHTS > 0
+    if (amb<0.7) {
+      vec3 pv=(viewMatrix*vec4(vWPos,1.0)).xyz;
+      vec3 nv=mat3(viewMatrix)*N, vv=normalize(-pv);
+      for (int i=0; i<NUM_POINT_LIGHTS; i++) {
+        vec3 toLamp=pointLights[i].position-pv;
+        float dist=length(toLamp);
+        vec3 halfway=normalize(vv+toLamp/max(dist,0.01));
+        float fade=getDistanceAttenuation(dist,pointLights[i].distance,pointLights[i].decay);
+        col+=pointLights[i].color*fade*(0.12+1.7*pow(max(dot(halfway,nv),0.0),96.0));
+      }
+    }
+  #endif
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>

@@ -39,6 +39,7 @@ export function bakeRig(rig, clips) {
   const map = {}; let row = 0;
   for (const c of clips) {
     map[c.name] = { row, frames: c.frames };
+    if (c.stride) map[c.name].stride = c.stride;
     for (let f = 0; f < c.frames; f++) {
       const { rot, root } = c.fn(f / c.frames);
       const mats = rig.pose(rot, root || [0, 0, 0]);
@@ -57,6 +58,9 @@ export function bakeRig(rig, clips) {
 const SKIN_PARS = /* glsl */`
 attribute vec4 aBoneIdx; attribute vec4 aBoneW;
 attribute vec4 iClip; // row, frames, phase, rate
+#ifdef QM_WALK_BLEND
+attribute vec2 iFrom; // outgoing frame and its remaining weight
+#endif
 uniform highp sampler2D uBones; uniform float uTime;
 mat4 qmBone(int b, int r) { int x = b * 4; return mat4(texelFetch(uBones, ivec2(x, r), 0), texelFetch(uBones, ivec2(x + 1, r), 0), texelFetch(uBones, ivec2(x + 2, r), 0), texelFetch(uBones, ivec2(x + 3, r), 0)); }
 mat4 qmSkin() {
@@ -66,14 +70,22 @@ mat4 qmSkin() {
   mat4 S = mat4(0.0);
   for (int k = 0; k < 4; k++) {
     float w = aBoneW[k]; if (w <= 0.0) continue; int b = int(aBoneIdx[k] + 0.5);
-    S += w * (qmBone(b, r0) * (1.0 - ft) + qmBone(b, r1) * ft);
+    mat4 pose = qmBone(b, r0) * (1.0 - ft) + qmBone(b, r1) * ft;
+    #ifdef QM_WALK_BLEND
+    if (iFrom.y > 0.0) pose = pose * (1.0 - iFrom.y) + qmBone(b, int(iFrom.x)) * iFrom.y;
+    #endif
+    S += w * pose;
   }
   return S;
 }`;
 
 // Patch a material (MeshStandardMaterial or MeshDepthMaterial) for instanced skinning.
 // extraPars / extraColor let the human material select colours per vertex group.
-export function skinPatch(mat, uniforms, { extraPars = '', afterColor = '', fragPars = '', fragMap = '', fragRough = '', fragLights = '', fragNormal = '', key = '', droop = false, afterBegin = '' } = {}) {
+export function skinPatch(mat, uniforms, { extraPars = '', afterColor = '', fragPars = '', fragMap = '', fragRough = '', fragLights = '', fragNormal = '', key = '', droop = false, afterBegin = '', walkBlend = false } = {}) {
+  if (walkBlend) {
+    mat.defines = { ...mat.defines, QM_WALK_BLEND: 1 };
+    mat.defaultAttributeValues = { ...mat.defaultAttributeValues, iFrom: [0, 0] };
+  }
   mat.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, uniforms);
     sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>\n${SKIN_PARS}\n${extraPars}\nmat4 gSkin;${droop ? '\nattribute vec4 aDroop;' : ''}`);

@@ -134,10 +134,20 @@ const PAL = {
 };
 const col = (rng, list) => lin(rng.pick(list));
 const PEOPLE = new Set(HUMAN_TYPES);
-// distance covered by one full gait cycle (two steps), in meters, for each locomotion clip
-const CYCLE = { walk: 1.0, carry: 0.86, pull: 0.78, bearer: 0.76, push: 0.8 };
 const BODY_LEN = { donkey: 1.15, donkeyC: 1.15, donkeyP: 1.15, horse: 1.6, ox: 1.7, camel: 1.6, pig: 0.9, dog: 0.6, oxcart: 2.2, barrow: 1.2, sedan: 1.2, sedanW: 1.2 };
 const CARTS = new Set(['oxcart', 'barrow', 'sedan', 'sedanW']);
+
+// Blend briefly from the last displayed pose when setting off or stopping.
+// Steady walking only samples the current clip, including on distant LODs.
+function blendPose(attr, slot, state, previous, phase, clip, dt) {
+  if (previous && previous !== clip) {
+    state.fromRow = previous.row + Math.round(phase * previous.frames) % previous.frames;
+    state.fade = 1;
+  }
+  const w = state.fade || 0;
+  attr.setXY(slot, state.fromRow || 0, w*w*(3 - 2*w));
+  state.fade = Math.max(0, w - dt/0.18);
+}
 
 export class Crowd {
   constructor(plan, ctx, scene, boats, Q, people = null) {
@@ -160,6 +170,7 @@ export class Crowd {
       g.setAttribute('iCol2', new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3));
       if (skinned) {
         g.setAttribute('iCol3', new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3));
+        if (mat.defines?.QM_WALK_BLEND) g.setAttribute('iFrom', new THREE.InstancedBufferAttribute(new Float32Array(cap * 2), 2));
         g.setAttribute('iClip', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4));
         g.setAttribute('iMisc', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4));
       } else g.setAttribute('iAnim', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4));
@@ -448,7 +459,7 @@ export class Crowd {
       else a.kind = x < 80 ? 'city' : 'country';
       // walk at the pace that suits the person's gait (an old man shuffles, a porter trudges)
       const M = this.P && this.P.motion;
-      if (M && a.mode === 'walk' && !a.group && !a.bounce && a.gait && M.stride[a.gait]) { const nat = M.stride[a.gait] / M.seconds[a.gait] * (this.P.templates[a.tpl] ? this.P.templates[a.tpl].hipH / 0.95 : 1); a.speed = Math.min(1.6, Math.max(0.45, nat * (0.88 + R.next() * 0.2))); }
+      if (M && a.mode === 'walk' && !a.group && !a.bounce && a.gait && M.stride[a.gait]) { const nat = this.P.templates[a.tpl].clips[a.gait].stride * a.scale / M.seconds[a.gait]; a.speed = Math.min(1.6, Math.max(0.45, nat * (0.88 + R.next() * 0.2))); }
       if (M && a.mode === 'static' && a.tpl && a.clip === 'talk' && R.chance(0.3)) a.idleClip = a.kind === 'market' || a.kind === 'night' ? 'call_normal' : 'respond_normal';
       // some townsfolk walking about in the evening carry their own lanterns
       if (a.kind === 'city' && a.mode === 'walk' && R.chance(0.25)) a.lantern = 'evening';
@@ -484,7 +495,7 @@ export class Crowd {
     const R2 = this.radius * this.radius; const cx = cam.position.x, cz = cam.position.z;
     const meshes = this.meshes; const cnt = {}; for (const k in meshes) cnt[k] = 0;
     const m = this._m, q = this._q, p = this._p, sc = this._s, e = this._e; const tmp = {};
-    const HC = this.P ? this.P.templates[this.P.names[0]].clips : this.H.clips; const AS = this.A.species;
+    const AS = this.A.species;
     let towLead = null;
     // spatial hash of last positions for local avoidance
     const hash = this._hash || (this._hash = new Map()); hash.clear();
@@ -542,22 +553,41 @@ export class Crowd {
         if (a.x != null) { const vx = x - a.x, vz = z - a.z; if (vx * vx + vz * vz > 1e-6) tgt = Math.atan2(vx, vz); }
         if (a.ryCur == null) a.ryCur = tgt; else { let d = tgt - a.ryCur; d -= Math.round(d / (Math.PI * 2)) * Math.PI * 2; a.ryCur += clamp(d, -dt * 3.2, dt * 3.2); }
         ry = a.ryCur;
-        a.vel = a.pause > 0 ? 0 : a.speed * (a.slowF ?? 1);
+        const travel = a.x == null ? 0 : Math.hypot(x - a.x, z - a.z);
+        a.vel = dt > 0 && travel < 6 ? travel / dt : 0;
         moving = !a.noAnim && a.vel > 0.05; a.x = x; a.z = z; a.ry = ry;
       } else if (a.mode === 'static') { x = a.x; z = a.z; ry = a.ry; }
       else if (a.mode === 'ride') { const mt = a.mount; x = mt.x; z = mt.z; ry = mt.ry; }
-      else if (a.mode === 'follow') { const r = a.ref; x = r.x + Math.sin(r.ry) * a.dz; z = r.z + Math.cos(r.ry) * a.dz; ry = r.ry; a.vel = r.vel ?? r.speed; moving = a.vel > 0.05; }
+      else if (a.mode === 'follow') { const r = a.ref; x = r.x + Math.sin(r.ry) * a.dz; z = r.z + Math.cos(r.ry) * a.dz; ry = r.ry; }
       else if (a.mode === 'boat') { const g = a.boat; p.set(a.lx, a.ly, a.lz).applyMatrix4(g.matrixWorld); x = p.x; z = p.z; ry = g.rotation.y + a.lry; a._y = p.y; }
       else if (a.mode === 'tow') {
         const g = a.boat; const L = this.plan.riverLine;
         const n = L.nearest(g.position.x, g.position.z); const at = L.at(Math.max(0, n.s - 20 - a.idx * 1.5), tmp);
         let off = (at.w || 30) / 2 + 2.4 + (a.idx % 2) * 0.8;
         for (let k = 0; k < 12 && this.ctx.heightAt(at.x + at.dz * off, at.z - at.dx * off) < WATER_Y + 0.25; k++) off += 0.7;
-        x = at.x + at.dz * off; z = at.z - at.dx * off; ry = Math.atan2(-at.dx, -at.dz); a.vel = 0.25;
+        x = at.x + at.dz * off; z = at.z - at.dx * off; ry = Math.atan2(-at.dx, -at.dz);
         if (a.idx === 5) towLead = [x, z];
       }
       if (x == null) continue;
-      if (a.talkT > 0 && player) { a.talkT -= dt; if (a.mode === 'walk') a.pause = Math.max(a.pause || 0, 0.4); ry = Math.atan2(player.pos.x - x, player.pos.z - z); if (a.mode === 'walk' || a.mode === 'static') { a.ryCur = ry; if (a.mode === 'static') a.ry0 ??= a.ry; } moving = false; a._talk = true; } else a._talk = false;
+      if (a.mode === 'follow' || a.mode === 'tow') {
+        const travel = a.motionX == null ? 0 : Math.hypot(x - a.motionX, z - a.motionZ);
+        a.vel = dt > 0 && travel < 6 ? travel / dt : 0;
+        a.motionX = x; a.motionZ = z;
+        moving = a.vel > 0.05;
+      }
+      a._talk = a.talkT > 0 && !!player;
+      if (a._talk) {
+        a.talkT -= dt;
+        if (a.mode === 'walk') a.pause = Math.max(a.pause || 0, 0.4);
+        moving = false;
+      }
+      if (a._talk || a.talkYaw != null) {
+        const target = a._talk ? Math.atan2(player.pos.x-x,player.pos.z-z) : ry;
+        const from = a.talkYaw ?? ry;
+        const delta = Math.atan2(Math.sin(target-from), Math.cos(target-from));
+        ry = from + clamp(delta, -2.8*dt, 2.8*dt);
+        a.talkYaw = !a._talk && Math.abs(delta) <= 2.8*dt ? null : ry;
+      }
       const dx = x - cx, dz = z - cz; const d2 = dx * dx + dz * dz; if (d2 > R2) continue;
       if (player && a.mode !== 'boat' && a.mode !== 'ride') {
         const px = x - player.pos.x, pz = z - player.pos.z; const dd = px * px + pz * pz; const rr = a.type === 'oxcart' || a.type === 'camel' || a.type === 'horse' || a.type === 'ox' ? 1.4 : 0.45;
@@ -582,28 +612,37 @@ export class Crowd {
       at.iCol1.array.set(a.c1, i * 3); at.iCol2.array.set(a.c2, i * 3);
       if (mesh.userData.skinned) {
         at.iCol3.array.set(a.c3 || a.c2, i * 3);
-        let clip;
+        const previous = a.clipName, previousPhase = a.ph || 0;
+        let clip, gesture = false;
         if (isP) {
+          const HC = a.tpl ? this.P.templates[a.tpl].clips : this.H.clips;
           const loco = moving || a.mode === 'tow';
           const name = a._talk ? 'talk' : loco ? (a.mode === 'tow' ? 'pull' : a.mode === 'follow' ? 'bearer' : a.clip === 'pull' || a.clip === 'bearer' || a.clip === 'push' ? a.clip : a.type === 'porter' ? 'carry' : 'walk') : a.mode === 'follow' ? 'idle' : a.clip || 'idle';
           const nm = night > 0.5 && a.mode === 'boat' && (name === 'pole' || name === 'scull' || name === 'wave') ? 'sit' : name;
-          if (nm === 'walk') a.fastWalk = a.fastWalk ? (a.vel || 0) > 1.08 : (a.vel || 0) > 1.3; const fast = nm === 'walk' && this.P && this.P.fastStride && a.fastWalk; clip = HC[fast ? 'walkFast' : nm] || HC[nm];
+          if (nm === 'walk') a.fastWalk = (a.vel || 0) > (a.fastWalk ? 1.08 : 1.30);
+          const style = nm === 'walk' && !a.group && HC[a.gait] ? a.gait
+            : nm === 'walk' && a.fastWalk && HC.walkFast ? 'walkFast' : nm;
+          clip = HC[style] || HC.idle;
           if (a.lantern && a.lanternOn && glow > 0.05 && lan.length < 60 && d < 90) { const ox = -0.28, oz = 0.32; const c0 = Math.cos(ry), s0 = Math.sin(ry); lan.push({ x: x + ox * c0 + oz * s0, y: y + 0.82, z: z - ox * s0 + oz * c0 }); }
           if (a.mode === 'ride') { a.ph = a.mount.ph || 0; rate = 0; }
-          else rate = loco ? (a.vel || 0) / ((this.P && this.P.walkStride && CYCLE[name] ? (fast ? this.P.fastStride / this.P.walkStride : 1) * this.P.walkStride * (this.P.templates[a.tpl] ? this.P.templates[a.tpl].hipH / 0.95 : 1) : (CYCLE[name] || 1)) * (a.scale || 1)) : name === 'idle' || name === 'talk' || name === 'sit' || name === 'lean' ? 0.11 + (a.phase || 0) * 0.04 : 0.33;
+          else if (clip.stride) rate = (a.vel || 0) / (clip.stride * (a.scale || 1));
+          else rate = ['idle','talk','sit','lean'].includes(name) ? 0.11 + (a.phase || 0) * 0.04 : 0.33;
           const M = this.P && this.P.motion;
           if (M) {
-            // personal walking style (elderly, tired, feminine, proud ...) from motion capture
-            if (nm === 'walk' && a.gait && M.stride[a.gait] && HC[a.gait] && !a.group) { clip = HC[a.gait]; rate = (a.vel || 0) / (M.stride[a.gait] * (this.P.templates[a.tpl] ? this.P.templates[a.tpl].hipH / 0.95 : 1) * (a.scale || 1)); }
-            else if (!loco && !a._talk && a.idleClip && HC[a.idleClip]) { clip = HC[a.idleClip]; rate = 1 / (M.seconds[a.idleClip] || 6); }
+            if (!loco && !a._talk && a.idleClip && HC[a.idleClip]) { clip = HC[a.idleClip]; rate = 1 / (M.seconds[a.idleClip] || 6); }
             // one-off gestures: a bow when greeted, pointing the way when asked
-            if (a.gestureT > 0 && HC[a.gesture]) { a.gestureT -= dt; clip = HC[a.gesture]; rate = 1 / (M.seconds[a.gesture] || 3); if (a.clipName !== clip) { a.clipName = clip; a.ph = 0; } }
+            if (a.gestureT > 0 && HC[a.gesture]) { gesture = true; clip = HC[a.gesture]; rate = 1 / (a.gestureDuration || M.seconds[a.gesture] || 3); a.gestureT -= dt; }
           }
         } else {
           const S = AS[ANIMAL_TYPES[a.type][0]]; clip = S.bake.clips[moving ? 'walk' : 'idle']; rate = moving ? (a.vel || 0) / (S.stride * (a.scale || 1)) : 0.1;
         }
-        if (a.clipName !== clip) { a.clipName = clip; a.ph = a.mode === 'ride' ? a.ph : (a.phase || 0); }
+        if (a.clipName !== clip) {
+          if (gesture) a.ph = 0;
+          else if (a.mode !== 'ride' && !(a.clipName?.stride && clip.stride)) a.ph = a.phase || 0;
+          a.clipName = clip;
+        }
         a.ph = (a.ph ?? a.phase ?? 0) + rate * dt; a.ph -= Math.floor(a.ph);
+        if (isP) blendPose(at.iFrom, i, a, previous, previousPhase, clip, dt);
         at.iClip.array[i * 4] = clip.row; at.iClip.array[i * 4 + 1] = clip.frames; at.iClip.array[i * 4 + 2] = a.ph; at.iClip.array[i * 4 + 3] = 0;
         at.iMisc.array[i * 4] = a.face || 0; at.iMisc.array[i * 4 + 1] = a.tone || 1; at.iMisc.array[i * 4 + 2] = a.straw || 0.5; at.iMisc.array[i * 4 + 3] = a.dirt || 0;
       } else { a.wheel = ((a.wheel || 0) + (a.vel || 0) * dt / (a.type === 'oxcart' ? 0.86 : a.type === 'barrow' ? 0.44 : 1)) % (Math.PI * 2); at.iAnim.array[i * 4] = a.wheel; at.iAnim.array[i * 4 + 1] = 0; at.iAnim.array[i * 4 + 2] = 0; at.iAnim.array[i * 4 + 3] = 0; }
@@ -612,6 +651,7 @@ export class Crowd {
     for (const key in meshes) {
       const mesh = meshes[key]; mesh.count = cnt[key]; if (!cnt[key]) { mesh.visible = false; continue; } mesh.visible = true; mesh.instanceMatrix.needsUpdate = true;
       const at = mesh.geometry.attributes; at.iCol1.needsUpdate = true; at.iCol2.needsUpdate = true;
+      if (at.iFrom) at.iFrom.needsUpdate = true;
       if (mesh.userData.skinned) { at.iCol3.needsUpdate = true; at.iClip.needsUpdate = true; at.iMisc.needsUpdate = true; } else at.iAnim.needsUpdate = true;
     }
     for (const [fm, base] of this.furShells) { fm.count = base.count; fm.visible = base.visible && base.count > 0; }
@@ -632,14 +672,19 @@ export function makeAvatar(scene, uTime, people = null) {
   g.setAttribute('iCol3', new THREE.InstancedBufferAttribute(new Float32Array(lin(0x2f3846)), 3));
   g.setAttribute('iClip', new THREE.InstancedBufferAttribute(new Float32Array([H.clips.idle.row, H.clips.idle.frames, 0, 0.12]), 4));
   g.setAttribute('iMisc', new THREE.InstancedBufferAttribute(new Float32Array([1, 1.04, 0.5, 0]), 4));
+  g.setAttribute('iFrom', new THREE.InstancedBufferAttribute(new Float32Array(2), 2));
+  const transition = { clip: H.clips.idle, phase: 0 };
   const m = new THREE.InstancedMesh(g, H.material, 1); m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false; m.customDepthMaterial = H.material.userData.depth;
   scene.add(m);
   const mat4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), s = new THREE.Vector3(1, 1, 1), v = new THREE.Vector3();
   return {
-    mesh: m,
-    set(x, y, z, ry, amp, rate, phase) {
+    mesh: m, walkStride: (H.clips.walkFast || H.clips.walk).stride,
+    set(x, y, z, ry, amp, rate, phase, dt = 0.016) {
       e.set(0, ry, 0); q.setFromEuler(e); mat4.compose(v.set(x, y, z), q, s); m.setMatrixAt(0, mat4); m.instanceMatrix.needsUpdate = true;
       const a = g.attributes.iClip.array; const c = (rate === 'walk' && H.clips.walkFast) ? H.clips.walkFast : H.clips[rate] || H.clips.idle;
+      blendPose(g.attributes.iFrom, 0, transition, transition.clip, transition.phase, c, dt);
+      g.attributes.iFrom.needsUpdate = true;
+      transition.clip = c; transition.phase = phase;
       a[0] = c.row; a[1] = c.frames; a[2] = phase - Math.floor(phase); a[3] = 0; g.attributes.iClip.needsUpdate = true;
     },
   };

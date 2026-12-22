@@ -5,6 +5,9 @@ import { buildPlan, paintToWorld, worldToPaint, regionAt, WATER_Y, PAINT } from 
 import { buildTerrain, Water } from './terrain.js';
 import { Kit, LIGHTS, makeMaterials, buildHouse, buildStall, buildProp, buildFence, buildWallSeg, buildGate, buildRevetments } from './arch.js';
 import { buildRainbowBridge, buildFlatBridge } from './bridge.js';
+import { buildWharves, buildBankPlants } from './wharves.js';
+import { ContactShading } from './contact.js';
+import { RiverAir } from './riverair.js';
 import { Boats } from './boats.js';
 import { Trees } from './trees.js';
 import { Crowd, makeAvatar } from './figures.js';
@@ -58,6 +61,7 @@ async function build() {
   renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.95;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  world.contact = new ContactShading(renderer);
   scene = new THREE.Scene();
   camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 1500); camera.layers.enable(1);
   scene.fog = new THREE.FogExp2(new THREE.Color(0.67, 0.7, 0.7), Q >= 1 ? 0.0040 : 0.0052);
@@ -113,9 +117,12 @@ async function build() {
   for (const f of plan.fences) buildFence(kit, f, ctx);
   for (const w of plan.walls) buildWallSeg(kit, w[0], w[1], w[2], w[3], ctx);
   buildRevetments(kit, plan, ctx);
+  buildWharves(kit, plan, ctx);
+  buildBankPlants(kit, plan, ctx);
   setProgress(0.66, '合成几何'); await nextFrame();
   const statics = new THREE.Group(); statics.name = 'statics'; world.statics = statics;
-  world.tris = kit.build(mats, statics); scene.add(statics);
+  world.detailClusters = [];
+  world.tris = kit.build(mats, statics, world.detailClusters); scene.add(statics);
   // surface height for agents (bridge decks override the ground)
   const B = plan.bridge;
   const surfaceY = (x, z) => {
@@ -139,13 +146,13 @@ async function build() {
   const avatar = makeAvatar(scene, crowd.uTime, people); avatar.mesh.layers.set(1);
   const player = new Player(camera, ui.canvas, world.solids, world.outskirts ? world.outskirts.heightAt : terr.heightAt, avatar); world.player = player;
   if (world.outskirts) player.extraBlocked = world.outskirts.blocked;
-  if (people && people.fastStride) player.walkCycle = people.fastStride * people.templates.scholar.hipH / 0.95;
   player.onView = (m) => { ui.btnView.textContent = m === 'fp' ? '第一人称' : '第三人称'; };
   player.onLockChange = (l) => { ui.lockHint.hidden = l || S.mode !== 'world' || mobile; ui.world.classList.toggle('locked', l); };
   player.onJoy = (j) => { if (!j) { ui.joy.hidden = true; return; } ui.joy.hidden = false; ui.joy.style.transform = `translate(${j.x0 - 50}px, ${j.y0 - 50}px)`; const dx = clamp(j.x - j.x0, -40, 40), dy = clamp(j.y - j.y0, -40, 40); ui.joyK.style.transform = `translate(${dx}px, ${dy}px)`; };
   if (params.get('view') === 'tp') player.toggleView();
   player.onFly = (on) => { ui.btnFly.classList.toggle('on', on); ui.btnFly.textContent = on ? '飞行中' : '飞行'; };
   world.dn = new DayNightRig({ renderer, scene, sun, hemi, sky, water, trees, makeEnvSky: () => makeSky(sunDir), Q }); world.dn.apply(DN.update(0));
+  world.air = new RiverAir(scene, plan, kit.steamSources, LIGHTS, sky.uniforms.cloudField.value);
   world.lights = new LightPool(scene, Q >= 1 ? 6 : 3, LIGHTS, boats);
   world.interact = new Interact({ world, DN, signText, isActive: () => S.mode === 'world' && !S.fly });
   setProgress(0.93, '点染'); await nextFrame();
@@ -178,19 +185,26 @@ function arrive(s, v, opts = {}) {
   // snapping: clicks on the bridge land on the deck
   const B = world.plan.bridge; const [lx, u] = B.toLocal(x, z); let high = false;
   if (Math.abs(lx) < 10 && Math.abs(u) < B.half + 3) { const uu = clamp(u, -B.half + 2, B.half - 2); const l2 = clamp(lx, -2.5, 2.5); tx = B.cx + l2 * B.az + uu * B.ax; tz = B.cz - l2 * B.ax + uu * B.az; high = true; }
-  const yaw = opts.yaw != null ? opts.yaw : 0;
+  const yaw = opts.yaw ?? (high ? Math.atan2(-B.ax,-B.az) + (u > 0 ? Math.PI : 0) : 0);
+  world.boats.beginVisit();
   P.teleport(tx, tz, yaw, high);
   ui.scroll.hidden = true; ui.scroll.classList.remove('leaving'); ui.world.hidden = false;
   S.mode = 'world'; P.enabled = false;
-  const endPos = new THREE.Vector3(P.pos.x, P.pos.y + 1.6, P.pos.z);
-  const endQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0, 'YXZ'));
-  if (opts.instant) { S.fly = null; P.enabled = true; ui.mist.classList.remove('on'); }
-  else {
-    const start = new THREE.Vector3(P.pos.x, P.pos.y + 46, P.pos.z + 62);
-    const look = new THREE.Matrix4().lookAt(start, new THREE.Vector3(P.pos.x, P.pos.y, P.pos.z - 6), new THREE.Vector3(0, 1, 0));
-    const startQ = new THREE.Quaternion().setFromRotationMatrix(look);
-    S.fly = { t: 0, dur: 3.4, start, end: endPos, startQ, endQ };
-    camera.position.copy(start); camera.quaternion.copy(startQ);
+  P.update(0);
+  if (opts.instant || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    S.fly = null; P.enabled = true; ui.mist.classList.remove('on');
+  } else {
+    const end = camera.position.clone(), endQ = camera.quaternion.clone();
+    const start = high ? new THREE.Vector3(B.cx-34*B.az-8*B.ax, WATER_Y+11, B.cz+34*B.ax-8*B.az)
+      : new THREE.Vector3(tx, P.pos.y+46, tz+62);
+    const focus = high ? new THREE.Vector3(B.cx,B.deckY(0)-0.9,B.cz) : new THREE.Vector3(tx,P.pos.y,tz-6);
+    const bend = high ? new THREE.Vector3(B.cx-21*B.az-8*B.ax, end.y+13, B.cz+21*B.ax-8*B.az)
+      : start.clone().lerp(end,0.35).add(new THREE.Vector3(0,4,0));
+    const above = end.clone(); above.y += high ? 11 : 8;
+    const path = new THREE.CubicBezierCurve3(start,bend,above,end);
+    camera.position.copy(start); camera.lookAt(focus);
+    S.fly = {startTime:performance.now(), duration:high ? 4700 : 3400, path, endQ, focus,
+      startQ:camera.quaternion.clone(), bridge:high};
     setTimeout(() => ui.mist.classList.remove('on'), 120);
   }
   updatePlace(true);
@@ -198,9 +212,20 @@ function arrive(s, v, opts = {}) {
   if (!S.loopOn) { S.loopOn = true; S.last = performance.now(); requestAnimationFrame(loop); }
 }
 
+function finishArrival() {
+  if (!S.fly || S.mode !== 'world') return;
+  S.fly=null;
+  const player=world.player;
+  player.enabled=true; player.update(0); ui.lockHint.hidden=player.locked || mobile;
+}
+ui.canvas.addEventListener('pointerdown', finishArrival);
+addEventListener('keydown', e => {
+  if (['Escape','KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) finishArrival();
+});
+
 function exitToScroll() {
   if (S.mode !== 'world') return;
-  S.mode = 'exit'; ui.mist.classList.add('on'); ui.mistText.textContent = '';
+  S.fly = null; S.mode = 'exit'; ui.mist.classList.add('on'); ui.mistText.textContent = '';
   if (document.pointerLockElement) document.exitPointerLock();
   world.player.enabled = false;
   setTimeout(() => {
@@ -212,7 +237,7 @@ function exitToScroll() {
 }
 
 function teleportTo(s, v) {
-  ui.mist.classList.add('on', 'quick');
+  finishArrival(); ui.mist.classList.add('on', 'quick');
   setTimeout(() => {
     const [x, z] = paintToWorld(s, v); world.player.teleport(x, z, world.player.yaw);
     ui.mist.classList.remove('on'); setTimeout(() => ui.mist.classList.remove('quick'), 500);
@@ -238,8 +263,8 @@ const toggleMap = () => { ui.mini.hidden = !ui.mini.hidden; btnMap.classList.tog
 btnMap.addEventListener('click', toggleMap);
 addEventListener('keydown', (e) => { if (S.mode === 'world' && e.code === 'KeyN' && e.target.tagName !== 'INPUT') toggleMap(); });
 btnMusic.addEventListener('click', () => { const on = ambience.toggleMusic(); btnMusic.classList.toggle('off', !on); });
-ui.btnView.addEventListener('click', () => world.player && world.player.toggleView());
-ui.btnFly.addEventListener('click', () => { const P = world.player; if (!P) return; P.setFly(!P.fly); if (P.fly && mobile) { P.pos.y += 6; } });
+ui.btnView.addEventListener('click', () => { finishArrival(); world.player?.toggleView(); });
+ui.btnFly.addEventListener('click', () => { finishArrival(); const P = world.player; if (!P) return; P.setFly(!P.fly); if (P.fly && mobile) { P.pos.y += 6; } });
 ui.btnSound.addEventListener('click', () => { if (ambience.on) { ambience.stop(); ui.btnSound.classList.add('off'); } else { ambience.start(); ui.btnSound.classList.remove('off'); } });
 ui.btnQ.textContent = Q >= 1 ? '画质 · 高' : '画质 · 省';
 ui.btnQ.addEventListener('click', () => { Q = Q >= 1 ? 0 : 1; try { localStorage.setItem('qm-quality', String(Q)); } catch (e) {} applyQuality(); ui.btnQ.textContent = Q >= 1 ? '画质 · 高' : '画质 · 省'; });
@@ -258,13 +283,13 @@ function applyQuality() {
 }
 function onResize() {
   if (!renderer) return; renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  world.contact?.resize(renderer, Q >= 1);
   const pr = renderer.getPixelRatio(); world.water && world.water.setSize(innerWidth * pr, innerHeight * pr);
 }
 addEventListener('resize', onResize);
 
 // ---------------------------------------------------------------- loop
 const ambience = new Ambience();
-const easeIO = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 function loop(now) {
   if (S.mode === 'scroll') { S.loopOn = false; return; }
   requestAnimationFrame(loop);
@@ -275,16 +300,21 @@ const _v = new THREE.Vector3(), _pl = new THREE.Vector3(), _fw = new THREE.Vecto
 function frame(dt) {
   const P = world.player, t = S.t;
   if (S.fly) {
-    const f = S.fly; f.t += dt / f.dur; const k = easeIO(Math.min(1, f.t));
-    const mid = new THREE.Vector3().lerpVectors(f.start, f.end, k); mid.y += Math.sin(k * Math.PI) * 3;
-    camera.position.copy(mid); camera.quaternion.slerpQuaternions(f.startQ, f.endQ, easeIO(Math.min(1, f.t * 1.05)));
-    P.update(0); // keep avatar placed
-    if (P.mode === 'fp') P.avatar.mesh.visible = false;
-    camera.position.copy(mid); camera.quaternion.slerpQuaternions(f.startQ, f.endQ, easeIO(Math.min(1, f.t * 1.05)));
-    if (f.t >= 1) { S.fly = null; P.enabled = true; P.pitch = 0; ui.lockHint.hidden = P.locked || mobile; }
+    const f = S.fly, progress = clamp((performance.now()-f.startTime)/f.duration,0,1);
+    // Ease gently into the landing. The first half keeps the arch framed as
+    // the camera crosses the water, then blends to the playable camera pose.
+    const k = smoothstep(0,1,progress);
+    f.path.getPoint(k,camera.position);
+    if (f.bridge) camera.lookAt(f.focus); else camera.quaternion.copy(f.startQ);
+    camera.quaternion.slerp(f.endQ,smoothstep(0.16,0.90,k));
+    if (progress===1) finishArrival();
   } else P.update(dt);
   if (world.camOverride) { const c = world.camOverride; camera.position.set(c.p[0], c.p[1], c.p[2]); camera.lookAt(c.t[0], c.t[1], c.t[2]); if (c.fov && camera.fov !== c.fov) { camera.fov = c.fov; camera.far = 3000; camera.updateProjectionMatrix(); } if (c.nofog) scene.fog.density = 0; }
   camera.updateMatrixWorld();
+  const detailRange = Q >= 1 ? 48 : 22;
+  for (const { batch, bounds } of world.detailClusters) {
+    batch.visible = bounds.distanceToPoint(camera.position) < detailRange;
+  }
   // shadow camera follows (snapped to texels)
   const sun = world.sun; const gy = world.outskirts ? world.outskirts.heightAt(camera.position.x, camera.position.z) : P.pos.y;
   const alt = Math.max(0, camera.position.y - gy); const half = Math.min(650, world.shadowHalf + alt * 1.7);
@@ -297,8 +327,9 @@ function frame(dt) {
   DN.update(dt); world.dn.apply(DN, dt);
   sun.target.position.copy(tgt); sun.position.copy(tgt).addScaledVector(DN.light, 200 + alt * 1.5); sun.target.updateMatrixWorld(); sun.updateMatrixWorld();
   world.sky.mesh.position.copy(camera.position); world.sky.uniforms.time.value = t;
+  world.air.update(t, DN, Q);
   S.boatT = (S.boatT || 0) + dt * (1 - 0.97 * DN.night);
-  world.boats.update(S.boatT); world.trees.update(t, camera); world.crowd.update(dt, t, camera, P, DN); world.cover.update(camera);
+  world.boats.update(S.boatT, dt*(1-DN.night), camera); world.trees.update(t, camera); world.crowd.update(dt, t, camera, P, DN); world.cover.update(camera);
   const lantern = DN.uGlow.value > 0.15 && P.lantern !== false ? _pl.set(P.pos.x - Math.sin(P.yaw) * 0.55 + Math.cos(P.yaw) * 0.45, P.pos.y + 0.85, P.pos.z - Math.cos(P.yaw) * 0.55 - Math.sin(P.yaw) * 0.45) : null;
   world.lights.update(dt, camera, DN.uGlow.value, world.crowd.lanterns || [], lantern);
   if (world.crowd.lanternMesh) world.crowd.lanternMesh.visible = DN.uGlow.value > 0.01;
@@ -306,9 +337,9 @@ function frame(dt) {
   // skip the planar-reflection pass when no open water is near enough to matter
   const wd = world.plan.water.sample(camera.position.x, camera.position.z);
   world.water.enabled = Q >= 1 && wd < 140;
-  world.water.update(camera, t, DN.light, sun.color);
+  world.water.update(camera, t, DN.light, sun.color, world.boats);
   renderer.shadowMap.needsUpdate = true;
-  renderer.render(scene, camera);
+  world.contact.render(renderer, scene, camera);
   if (((t * 10) | 0) % 3 === 0) { updatePlace(false); updateClock(); }
   // ambience mix
   if (ambience.on && ((t * 10) | 0) % 2 === 0) {
@@ -353,6 +384,6 @@ setTimeout(() => build().catch((e) => { console.error(e); ui.loadText.textConten
 // test hook / deep link: ?at=s,v&yaw=deg
 window.__qm = { enterAt, exitToScroll, arrive, get world() { return world; }, get state() { return S; } };
 if (params.get('at')) {
-  const [s, v] = params.get('at').split(',').map(Number); const yaw = params.get('yaw') ? (+params.get('yaw') * Math.PI) / 180 : 0;
+  const [s, v] = params.get('at').split(',').map(Number); const yaw = params.has('yaw') ? (+params.get('yaw') * Math.PI) / 180 : undefined;
   setTimeout(() => enterAt(s, v, { instant: params.has('instant'), yaw }), 100);
 }

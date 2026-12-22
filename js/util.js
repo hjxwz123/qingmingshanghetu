@@ -338,7 +338,7 @@ export class MeshBuilder {
       }
     }
     const R = ws + 1;
-    for (let j = 0; j < hs; j++) for (let i = 0; i < ws; i++) { const a = base + j * R + i; this.q(a, a + R, a + R + 1, a + 1); }
+    for (let j = 0; j < hs; j++) for (let i = 0; i < ws; i++) { const a = base + j * R + i; this.q(a, a + 1, a + R + 1, a + R); }
   }
   // lathe around Y: prof = [[r,y],...] bottom to top
   lathe(x, y, z, prof, seg, c, cTop = null) {

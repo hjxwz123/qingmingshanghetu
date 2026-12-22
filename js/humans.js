@@ -1,3 +1,4 @@
+import { walkingClips } from './gait.js';
 import * as THREE from './three.js';
 import { Rig, bakeRig, packWeights, skinPatch } from './skin.js';
 import { mulberry32, clamp, lerp, smoothstep } from './util.js';
@@ -16,7 +17,7 @@ const BI = HUMAN_RIG.index;
 const BP = (n) => HUMAN_RIG.bones[BI[n]].pos;
 
 // ============================================================================ geometry builder
-class CB {
+export class CharacterMeshBuilder {
   constructor() { this.P = []; this.N = []; this.UV = []; this.M = []; this.BI = []; this.BW = []; this.I = []; }
   vert(p, n, uv, mat, w) { const [bi, bw] = packWeights(w); this.P.push(p[0], p[1], p[2]); this.N.push(n[0], n[1], n[2]); this.UV.push(uv[0], uv[1]); this.M.push(mat); this.BI.push(...bi); this.BW.push(...bw); return this.P.length / 3 - 1; }
   // generic grid surface: get(j,i) -> {p, uv, mat, w}; rows j=0..R, cols i=0..C (wrap: col C == col 0 positions)
@@ -406,7 +407,7 @@ function bundle(B, q) {
 // ============================================================================ character types
 export const HUMAN_TYPES = ['man', 'laborer', 'scholar', 'porter', 'hat', 'woman'];
 export function buildHuman(type, q, seed = 1) {
-  const B = new CB(); const rng = mulberry32(seed * 31 + q);
+  const B = new CharacterMeshBuilder(); const rng = mulberry32(seed * 31 + q);
   const robe = type === 'scholar', woman = type === 'woman';
   // lower body
   if (woman) { skirt(B, q, rng); legs(B, q, 'plain'); }
@@ -432,31 +433,6 @@ const wrap = (x) => x - Math.round(x);
 const bump = (p, c, w) => { const d = wrap(p - c) / w; return Math.exp(-d * d); };
 const S = (t) => Math.sin(t * Math.PI * 2), Cc = (t) => Math.cos(t * Math.PI * 2);
 
-function legGait(p, k = 1) {
-  // p = 0 heel strike, ~0.62 toe off, swing until 1
-  const thigh = (8 + 20 * Cc(p - 0.04)) * k; // + forward
-  const knee = (6 + 14 * bump(p, 0.13, 0.08) + 56 * bump(p, 0.73, 0.13)) * k;
-  const ankle = (-6 * bump(p, 0.0, 0.05) + 4 * bump(p, 0.08, 0.05) - 6 * bump(p, 0.4, 0.12) + 18 * bump(p, 0.62, 0.07) - 6 * bump(p, 0.8, 0.08)) * k; // + toes down
-  const toe = -22 * bump(p, 0.58, 0.07) * k;
-  return { thigh, knee, ankle, toe };
-}
-function walkPose(t, o = {}) {
-  const k = o.stride ?? 1; const lean = o.lean ?? 0;
-  const L = legGait(t, k), R = legGait(t + 0.5, k);
-  const armAmp = (o.arm ?? 1) * 17 * k;
-  const r = {
-    hips: [lean * 0.4, -5 * Cc(t) * k, 1.6 * S(2 * t)],
-    spine: [lean * 0.4 + 1.5, 2 * Cc(t) * k, 0], chest: [lean * 0.3 + 1, 3 * Cc(t) * k, -1.2 * S(2 * t)],
-    neck: [-lean * 0.5 - 2, 2 * S(t), 0], head: [-lean * 0.4 + 2, 1.5 * S(t), 0],
-    lThigh: [-L.thigh, 0, 1], lShin: [L.knee, 0, 0], lFoot: [L.ankle, 0, 0], lToe: [L.toe, 0, 0],
-    rThigh: [-R.thigh, 0, -1], rShin: [R.knee, 0, 0], rFoot: [R.ankle, 0, 0], rToe: [R.toe, 0, 0],
-    lUp: [armAmp * Cc(t) - 3, 0, 4], lLo: [-(12 + 12 * Math.max(0, -Cc(t))) * k, 0, 0], lHand: [0, 0, 6],
-    rUp: [-armAmp * Cc(t) - 3, 0, -4], rLo: [-(12 + 12 * Math.max(0, Cc(t))) * k, 0, 0], rHand: [0, 0, -6],
-    lClav: [0, 0, 1.5 * S(t)], rClav: [0, 0, -1.5 * S(t)],
-  };
-  const root = [0.012 * S(t), -0.012 * k + 0.014 * k * Cc(2 * t - 0.5), 0];
-  return { rot: r, root };
-}
 function runPose(t) {
   const leg = (p) => {
     const thigh = 14 + 34 * Cc(p - 0.06);
@@ -476,19 +452,52 @@ function runPose(t) {
     root: [0.015 * S(t), -0.04 + 0.05 * Math.abs(Cc(2 * t - 0.3)), 0],
   };
 }
+// Feet stay planted while breathing and attention move the upper body.
 function idlePose(t, o = {}) {
+  const breath = S(t*2-0.09), attention = S(t) + 0.23*S(3*t-0.13);
   const look = o.look ?? 1;
-  const br = S(t * 2) * 0.8;
-  return {
-    rot: {
-      hips: [0, 2 * S(t), 1.2 * S(t)], spine: [1 + br * 0.4, 0, 0], chest: [br, -1.5 * S(t), -0.8 * S(t)], neck: [-1, 0, 0],
-      head: [2 + 2 * S(t * 2 + 0.2), look * 18 * S(t), look * 2 * S(t * 2)],
-      lUp: [-2, 0, 5 + br], lLo: [-10, 0, 0], lHand: [0, 0, 8], rUp: [-2, 0, -5 - br], rLo: [-12, 0, 0], rHand: [0, 0, -8],
-      lThigh: [-1, 0, 2 + 1.2 * S(t)], lShin: [3 + 2 * Math.max(0, S(t)), 0, 0], lFoot: [-1, 0, 0],
-      rThigh: [-1, 0, -2 + 1.2 * S(t)], rShin: [3 + 2 * Math.max(0, -S(t)), 0, 0], rFoot: [-1, 0, 0],
-    },
-    root: [0.012 * S(t), -0.003, 0],
-  };
+  return { rot: {
+    spine: [0.7+0.45*breath, 1.3*S(t), 0.7*S(t-.08)],
+    chest: [-0.4-0.85*breath, -0.7*S(t), -0.45*S(t-.08)],
+    neck: [-0.9, look*1.8*attention, 0],
+    head: [0.8+look*1.3*S(2*t+.13), look*5.1*attention, look*.9*S(t+.19)],
+    lUp: [1+0.7*breath, 6, 1.2], rUp: [2-.5*breath, -6, -1.7],
+    lLo: [-9+.7*S(t), -18, 0], rLo: [-12-.8*S(t+.16), 18, 0],
+    lHand: [2,-19,-2], rHand: [2,19,2]
+  }, root: [0,0,0] };
+}
+export function socialPose(t, name) {
+  const pose = idlePose(t, { look: .35 }), r=pose.rot;
+  const ease = x => { x = Math.max(0,Math.min(1,x)); return x*x*(3-2*x); };
+  const beat = (start, peak, end) => ease((t-start)/(peak-start))*(1-ease((t-peak)/(end-peak)));
+  if (name.startsWith('bow_')) {
+    const a=beat(.04,.38,.93), hands=beat(0,.27,.98);
+    const depth=name==='bow_old'?16:name==='bow_proud'?12:23;
+    // Hinge above the planted pelvis and gather the hands in front.
+    r.spine=[depth*.58*a,0,0]; r.chest=[depth*.42*a,0,0];
+    r.neck=[3*a,0,0]; r.head=[5*a,0,0];
+    for(const [side,sign] of [['l',1],['r',-1]]){
+      r[side+'Up']=[-16*hands,sign*(6-29*hands),sign*(1-9*hands)];
+      r[side+'Lo']=[-10-39*hands,-sign*(18-2*hands),-sign*4*hands];
+    }
+  } else if(name.startsWith('guide_') || name.startsWith('call_')) {
+    const call=name.startsWith('call_'), a=beat(.09,.35,.92), hand=beat(.15,.44,.95);
+    const reach=name==='guide_old'?.79:1;
+    r.chest=[-.7,-7*a,1.1*a];r.head=[-2*a,-16*beat(.025,.25,.83),0];
+    r.rClav=[0,-3*a,-1.3*a];
+    r.rUp=[-a*(call?44:50)*reach,-6-16*a,-2-(call?10:20)*a];
+    r.rLo=[-12-(call?53:19)*hand,-8-10*hand,2*hand];
+    r.rHand=[3-6*hand,-6+13*hand,-5*hand];
+  } else {
+    const a=beat(.04,.20,.55), b=beat(.48,.68,.94), nod=beat(.23,.34,.53);
+    const k=name==='respond_normal'?.65:1;
+    r.chest=[.6+nod, -2.6*a+1.9*b, -.6*a];r.head=[1+4*nod-1.3*b,3*a-3*b,1.1*b];
+    r.rUp=[1-k*(12*a+6*b),-6-6*a,-2-3*a];
+    r.rLo=[-12-k*(44*a+18*b),18-15*a,2*a];
+    r.rHand=[2-6*a,19-23*a,-3*a];
+    r.lUp=[1-7*b,6+4*b,1+2*b];r.lLo=[-9-24*k*b,-18+6*b,0];
+  }
+  return pose;
 }
 function sitPose(t) {
   const br = S(t * 2) * 0.8;
@@ -514,17 +523,18 @@ function ridePose(t) {
 }
 function merge(base, over) { const r = { ...base.rot }; for (const k in over) r[k] = over[k]; return { rot: r, root: base.root }; }
 
+const makeWalk = walkingClips(HUMAN_RIG);
 export const HUMAN_CLIPS = [
-  { name: 'walk', frames: 24, fn: (t) => walkPose(t) },
+  makeWalk({ name: 'walk' }),
   { name: 'run', frames: 20, fn: runPose },
   { name: 'idle', frames: 32, fn: (t) => idlePose(t) },
-  { name: 'talk', frames: 32, fn: (t) => merge(idlePose(t, { look: 0.4 }), { rUp: [-16 + 6 * S(t * 2), 0, -8], rLo: [-48 + 16 * S(t * 3), 0, 0], rHand: [0, 0, -12], lUp: [-6, 0, 6], lLo: [-24, 0, 0], head: [3 + 4 * S(t * 4), 8 * S(t), 2 * S(t * 2)], neck: [-1 + 2 * S(t * 4 + 0.5), 0, 0] }) },
+  { name: 'talk', frames: 48, fn: t => socialPose(t,'talk') },
   { name: 'sit', frames: 32, fn: sitPose },
   { name: 'ride', frames: 16, fn: ridePose },
-  { name: 'carry', frames: 24, fn: (t) => merge(walkPose(t, { stride: 0.85, lean: 4, arm: 0.8 }), { rUp: [-38, 0, -22], rLo: [-118, 0, 0], rHand: [0, 0, -15] }) },
-  { name: 'pull', frames: 24, fn: (t) => merge(walkPose(t, { stride: 0.8, lean: 26, arm: 0 }), { lUp: [-22, 0, 14], lLo: [-95, 0, 0], rUp: [-30, 0, -10], rLo: [-105, 0, 0] }) },
-  { name: 'push', frames: 24, fn: (t) => merge(walkPose(t, { stride: 0.8, lean: 12, arm: 0 }), { lUp: [-34, 0, 14], lLo: [-24, 0, 0], lHand: [0, 0, 20], rUp: [-34, 0, -14], rLo: [-24, 0, 0], rHand: [0, 0, -20] }) },
-  { name: 'bearer', frames: 24, fn: (t) => merge(walkPose(t, { stride: 0.75, arm: 0 }), { lUp: [-25, 0, 18], lLo: [-110, 0, 0], rUp: [-20, 0, -8], rLo: [-25, 0, 0] }) },
+  makeWalk({ name: 'carry' }),
+  makeWalk({ name: 'pull' }),
+  makeWalk({ name: 'push' }),
+  makeWalk({ name: 'bearer' }),
   { name: 'pole', frames: 32, fn: (t) => { const p = 0.5 - 0.5 * Cc(t); return { rot: { hips: [8 + 10 * p, 0, 0], spine: [8 + 10 * p, 0, 0], chest: [6 + 8 * p, -10, 0], head: [-10 - 8 * p, 0, 0], lThigh: [-18 - 8 * p, 0, 4], lShin: [14 + 10 * p, 0, 0], rThigh: [16, 0, -4], rShin: [6, 0, 0], lUp: [-70 + 45 * p, 0, -6], lLo: [-40 + 25 * p, 0, 0], rUp: [-55 + 45 * p, 0, 8], rLo: [-50 + 30 * p, 0, 0] }, root: [0, -0.04 - 0.05 * p, 0] }; } },
   { name: 'scull', frames: 32, fn: (t) => ({ rot: { hips: [4, 12 * S(t), 0], spine: [6, 8 * S(t), 0], chest: [4, 8 * S(t), 0], head: [-4, -12 * S(t), 0], lThigh: [-12, 0, 6], lShin: [10, 0, 0], rThigh: [10, 0, -6], rShin: [6, 0, 0], lUp: [-55 - 12 * Cc(t), 0, 10], lLo: [-45, 0, 0], rUp: [-58 - 12 * Cc(t), 0, -10], rLo: [-40, 0, 0] }, root: [0.03 * S(t), -0.02, 0] }) },
   { name: 'wave', frames: 24, fn: (t) => merge(idlePose(t, { look: 0.3 }), { rUp: [-150, 0, -20], rLo: [-20 + 25 * S(t * 2), 0, 0], rHand: [0, 0, -10], lUp: [-75, 0, 10], lLo: [-15, 0, 0], head: [-10, 0, 0], chest: [-4, 8, 0] }) },
@@ -628,6 +638,7 @@ export function makeHumanMaterial(bake, faceTex, uTime) {
   const U = { uBones: { value: bake.tex }, uTime };
   const mat = new THREE.MeshStandardMaterial({ map: faceTex, vertexColors: true, roughness: 0.85, metalness: 0 });
   skinPatch(mat, U, {
+    walkBlend: true,
     extraPars: `attribute float aMat; attribute vec3 iCol1; attribute vec3 iCol2; attribute vec3 iCol3; attribute vec4 iMisc; varying float vMat; varying float vFace;`,
     afterColor: `
       vMat = aMat; vFace = iMisc.x;
@@ -686,7 +697,7 @@ export function makeHumanMaterial(bake, faceTex, uTime) {
       else if (vMat > 7.5 && vMat < 8.5) { roughnessFactor = 0.3; gMetal = 1.0; }`,
   });
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-  skinPatch(depth, U, {});
+  skinPatch(depth, U, { walkBlend: true });
   mat.userData.depth = depth;
   return mat;
 }

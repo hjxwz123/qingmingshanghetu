@@ -1,5 +1,7 @@
 // node tools/mh/build.mjs  ->  assets/people/people.json + people.bin + textures
 import fs from 'fs';
+import { DataUtils } from '../../lib/three.module.js';
+import { tailorPeople } from './tailoring.mjs';
 import { MeshoptSimplifier } from '../node/node_modules/meshoptimizer/index.js';
 await MeshoptSimplifier.ready;
 import { makeBody, MeshOut, addProxy, PX, srcFromBase, srcFromProxy, addSrcFaces } from './body.mjs';
@@ -23,9 +25,6 @@ export const MAT = { skin: 0, c1: 1, c2: 2, c3: 3, hair: 4, straw: 5, gauze: 6, 
 
 const chunks = []; let off = 0;
 function push(typed) { const pad = (4 - (off % 4)) % 4; if (pad) { chunks.push(Buffer.alloc(pad)); off += pad; } const b = Buffer.from(typed.buffer, typed.byteOffset, typed.byteLength); chunks.push(b); const o = off; off += b.length; return o; }
-// float -> IEEE half
-const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
-function half(v) { f32[0] = v; const x = u32[0]; const s = (x >>> 16) & 0x8000; let e = ((x >>> 23) & 0xff) - 127 + 15; let m = x & 0x7fffff; if (e <= 0) return s; if (e >= 31) return s | 0x7c00; return s | (e << 10) | ((m + 0x1000) >>> 13 > 0x3ff ? (e++, 0) : (m + 0x1000) >>> 13); }
 // decimate cloth/hair (and lightly the skin) of the close-up LOD, keeping seams between parts locked
 function simplify(m, lod, ratios = null) {
   if (lod > 0 && !ratios) return;
@@ -45,7 +44,7 @@ function simplify(m, lod, ratios = null) {
 }
 function packMesh(m, lod, ratios = null) {
   simplify(m, lod, ratios); m.normals(); const n = m.n;
-  const P = Uint16Array.from(m.P, half), UV = Uint16Array.from(m.UV, half);
+  const P = Uint16Array.from(m.P, DataUtils.toHalfFloat), UV = Uint16Array.from(m.UV, DataUtils.toHalfFloat);
   const N = new Int8Array(n * 4); for (let i = 0; i < n; i++) { N[i * 4] = Math.round(m.N[i * 3] * 127); N[i * 4 + 1] = Math.round(m.N[i * 3 + 1] * 127); N[i * 4 + 2] = Math.round(m.N[i * 3 + 2] * 127); }
   const BI = Uint8Array.from(m.BI); const BW = new Uint8Array(n * 4);
   for (let i = 0; i < n; i++) { let s = 0; const w = [0, 1, 2, 3].map((k) => Math.round(m.BW[i * 4 + k] * 255)); s = w[0] + w[1] + w[2] + w[3]; w[0] += 255 - s; BW.set(w, i * 4); }
@@ -93,6 +92,7 @@ for (const [name, T] of Object.entries(RB_TEMPLATES)) {
   meta.templates[name] = { rig: body.rig, skin: null, skinFile: tex.skin, skinNFile: tex.skinN, partsFile: tex.parts, hipH: body.rig[0][2][1], height: T.height, lods, tris: lods.map((l) => l.ni / 3), rb: true };
   console.log(name, 'tris', lods.map((l) => l.ni / 3).join('/'), 'verts', lods.map((l) => l.n).join('/'), `${Date.now() - t0}ms`);
 }
-fs.writeFileSync(`${OUT}/people.bin`, Buffer.concat(chunks));
+const pack = tailorPeople(meta, Buffer.concat(chunks));
+fs.writeFileSync(`${OUT}/people.bin`, pack);
 fs.writeFileSync(`${OUT}/people.json`, JSON.stringify(meta));
-console.log('bin', (off / 1048576).toFixed(2), 'MB');
+console.log('bin', (pack.length / 1048576).toFixed(2), 'MB');

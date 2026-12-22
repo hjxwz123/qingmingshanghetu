@@ -50,18 +50,21 @@ export class DayNight {
     if (useMoon) { this.lightCol.set(0.55, 0.64, 0.9); this.lightI = 0.26 * smoothstep(0.05, 0.3, this.moon.y) * night; }
     else { this.lightCol.copy(sunCol); this.lightI = 2.7 * smoothstep(-3, 10, el) * (1 - 0.35 * gold); }
     // sky dome colours
-    const dayZ = C(0.17, 0.31, 0.58), dayH = C(0.66, 0.7, 0.72);
-    const duskZ = C(0.16, 0.2, 0.42), duskH = C(0.95, 0.58, 0.36);
+    const dayZ = C(0.083, 0.225, 0.44), dayH = C(0.68, 0.74, 0.76);
+    const duskZ = C(0.095, 0.17, 0.34), duskH = C(0.95, 0.54, 0.31);
     const nightZ = C(0.008, 0.012, 0.03), nightH = C(0.03, 0.04, 0.07);
-    mixC(dayZ, duskZ, gold, this.zenith); mixC(this.zenith, nightZ, night, this.zenith);
-    mixC(dayH, duskH, gold * 0.85, this.horizon); mixC(this.horizon, nightH, night, this.horizon);
+    const twilight = 1-smoothstep(-6,6,el);
+    mixC(dayZ, duskZ, gold, this.zenith); this.zenith.lerp(C(0.038,0.071,0.16),twilight);
+    mixC(this.zenith, nightZ, night, this.zenith);
+    mixC(dayH, duskH, gold * 0.85, this.horizon); this.horizon.lerp(C(0.32,0.24,0.29),twilight);
+    mixC(this.horizon, nightH, night, this.horizon);
     if (el < -2) { const tw = smoothstep(-14, -2, el) * (1 - smoothstep(-2, 3, el)); this.horizon.lerp(C(0.24, 0.2, 0.32), tw * 0.5); }
     // ambient
-    mixC(C(0.62, 0.68, 0.78), C(0.5, 0.45, 0.5), gold * 0.6, this.hemiSky); mixC(this.hemiSky, C(0.16, 0.2, 0.34), night, this.hemiSky);
+    mixC(C(0.62, 0.68, 0.78), C(0.5, 0.45, 0.5), gold * 0.6, this.hemiSky); mixC(this.hemiSky, C(0.22, 0.27, 0.41), night, this.hemiSky);
     mixC(C(0.42, 0.37, 0.3), C(0.4, 0.3, 0.24), gold * 0.6, this.hemiGround); mixC(this.hemiGround, C(0.05, 0.05, 0.06), night, this.hemiGround);
-    this.hemiI = lerp(0.55, 0.16, night) * (1 - 0.25 * gold * (1 - night));
+    this.hemiI = lerp(0.55, 0.21, night) * (1 - 0.25 * gold * (1 - night));
     this.envI = lerp(0.5, 0.05, night);
-    mixC(C(0.67, 0.7, 0.7), C(0.74, 0.6, 0.5), gold * 0.7, this.fog); mixC(this.fog, C(0.03, 0.036, 0.055), night, this.fog);
+    mixC(C(0.67, 0.7, 0.7), C(0.74, 0.6, 0.5), gold * 0.7, this.fog); this.fog.lerp(C(0.25,0.21,0.25),twilight); mixC(this.fog, C(0.03, 0.036, 0.055), night, this.fog);
     this.exposure = lerp(0.95, 1.35, night) * (1 + 0.1 * gold * (1 - night));
     // lanterns: lit from dusk, most put out after midnight, all out at dawn
     const evening = smoothstep(16.8, 18.6, h) + (h < 6 ? 1 : 0);
@@ -101,13 +104,13 @@ export class DayNightRig {
     this.renderer.toneMappingExposure = D.exposure;
     const u = sky.uniforms; u.sunDir.value.copy(D.sun); u.zenith.value.copy(D.zenith); u.horizon.value.copy(D.horizon); u.ground.value.copy(D.fog).multiplyScalar(0.9);
     if (u.moonDir) { u.moonDir.value.copy(D.moon); u.night.value = D.night; u.dusk.value = D.gold; }
-    if (this.water) { const w = this.water.material.uniforms; w.skyTop.value.copy(D.zenith).lerp(D.horizon, 0.3); w.skyHor.value.copy(D.horizon); w.amb.value = lerp(1, 0.12, D.night) * (1 - 0.2 * D.gold); }
+    if (this.water) { const w = this.water.material.uniforms; w.skyTop.value.copy(D.zenith).lerp(D.horizon, 0.3); w.skyHor.value.copy(D.horizon); w.wakeActivity.value = 1-D.night; w.keyStrength.value = D.lightI / 2.7; w.amb.value = lerp(1, 0.12, D.night) * (1 - 0.2 * D.gold); }
     if (this.trees) this.trees.setSun(D.light, D.lightCol.clone().multiplyScalar(D.lightI / 2.7 + 0.05));
     // re-bake the image-based light when the sky has changed enough
     this.envCool = (this.envCool || 0) - (dt || 0);
     if ((Math.abs(D.hours - this.lastEnvH) > 0.25 && this.envCool <= 0) || this.lastEnvH < 0) {
       this.envCool = 3;
-      this.lastEnvH = D.hours; const e = this.envSky.uniforms; e.sunDir.value.copy(D.sun); e.zenith.value.copy(D.zenith); e.horizon.value.copy(D.horizon); e.ground.value.copy(D.fog);
+      this.lastEnvH = D.hours; const e = this.envSky.uniforms; e.time.value = sky.uniforms.time.value; e.sunDir.value.copy(D.sun); e.zenith.value.copy(D.zenith); e.horizon.value.copy(D.horizon); e.ground.value.copy(D.fog);
       if (e.moonDir) { e.moonDir.value.copy(D.moon); e.night.value = D.night; e.dusk.value = D.gold; e.noStars.value = 1; }
       const rt = this.pm.fromScene(this.envScene, 0.02, 1, 2000); if (this.envRT) this.envRT.dispose(); this.envRT = rt; scene.environment = rt.texture;
     }
@@ -132,7 +135,7 @@ export class LightPool {
       for (const m of moving) consider(m.x, m.y, m.z, 0.9);
       cand.sort((a, b) => a.d2 - b.d2); this.sel = cand.slice(0, this.lights.length);
     }
-    this.lights.forEach((L, i) => { const s = this.sel[i]; if (!s || glow < 0.01) { L.intensity = 0; return; } L.position.set(s.x, s.y - (s.room ? 0 : 0.25), s.z); L.intensity = glow * 4.2 * s.k * (1 - smoothstep(1400, 2500, s.d2)); L.distance = s.room ? 11 : 15; });
+    this.lights.forEach((L, i) => { const s = this.sel[i]; if (!s || glow < 0.01) { L.intensity = 0; return; } L.position.set(s.x, s.y - (s.room ? 0 : 0.25), s.z); L.intensity = glow * 7.8 * s.k * (1 - smoothstep(1400, 2500, s.d2)); L.distance = s.room ? 11 : 15; });
     if (playerLantern) { this.player.position.copy(playerLantern); this.player.intensity = 2.2; } else this.player.intensity = 0;
   }
 }

@@ -27,6 +27,18 @@ const STREAMS = [
   { id: 'ditch', pts: [[-222, 15.5, 6], [-222, 40, 8], [-220, 90, 8], [-218, 160, 8], [-216, 300, 8]] },
 ];
 
+// One stock entry drives both the objects on the counter and the vendor's menu.
+const STALL_STOCK = [
+  ['buns', [['炊饼', 3], ['羊肉包子', 6], ['胡饼', 4]]],
+  ['fruit', [['鲜果一兜', 8], ['枣儿', 5]]],
+  ['ceramics', [['香饮子', 6], ['甘豆汤', 4]]],
+  ['cakes', [['煎鱼', 10], ['糍糕', 4]]],
+  ['sweets', [['糖果子', 5], ['麻团', 3]]],
+  ['baskets', [['草鞋', 15], ['竹篮', 20]]],
+  ['candles', [['灯笼', 25], ['蜡烛', 10]]],
+  ['paper', [['纸钱', 8], ['柳枝', 2]]],
+];
+
 export function buildPlan(seed = 20261119) {
   const rng = new RNG(seed);
   const noise = makeNoise2D(seed);
@@ -435,16 +447,16 @@ export function buildPlan(seed = 20261119) {
     [-86.2, -34.2, 'grain', 'up'], [-87.3, -29.5, 'cargo', 'up'], [-86.6, -24.3, 'grain', 'up'], [-82.2, -15.3, 'grain', 'up'], [-83, -40.9, 'small', 'up'],
     [-73.1, -27.1, 'cargo', 'up', { move: 0.3, poling: true }], [-66.2, -37.3, 'grain', 'up', { move: 0.35, mast: true }], [-55.7, -31.4, 'cargo', 'down'],
     // s7 – moored along the north bank
-    [-46, -34, 'passenger', 'down'], [-30, -33.5, 'grain', 'down'], [-16, -33, 'cargo', 'down'],
+    [-46, -34, 'passenger', 'down'], [-30, -33.5, 'grain', 'down', { sail: 'furled' }], [-16, -33, 'cargo', 'down'],
     // s8 – the boat lowering its mast at the bridge; moored boats
-    [18.5, -22.5, 'grain', 'up', { bridgeBoat: true, mast: true }], [32, -27, 'passenger', 'down'], [44, -27, 'cargo', 'down'], [52, -24.5, 'grain', 'down'], [27, -4.5, 'cargo', 'down'], [42, -8, 'small', 'down'],
+    [18.5, -22.5, 'grain', 'up', { bridgeBoat: true, mast: true }], [32, -27, 'passenger', 'down'], [44, -27, 'cargo', 'down'], [52, -24.5, 'grain', 'down', { sail: 'reefed' }], [27, -4.5, 'cargo', 'down'], [42, -8, 'small', 'down'],
     // s9
     [82, -12, 'passenger', 'up', { towed: true, move: 0.25 }], [70, 0, 'cargo', 'down', { move: 0.2, poling: true }], [72, 20, 'grain', 'down'], [97, 0, 'cargo', 'down', { poling: true }],
     // s10–s11 – grain boats at the quays
-    [113, -11, 'grain', 'down', { mast: true }], [133, -9, 'cargo', 'down'], [146, -8, 'grain', 'down'], [111, -15, 'small', 'down'],
+    [113, -11, 'grain', 'down', { sail: 'reefed' }], [133, -9, 'cargo', 'down'], [146, -8, 'grain', 'down'], [111, -15, 'small', 'down'],
     [158, -6, 'cargo', 'up'], [181, 12, 'grain', 'down'], [196, 20, 'grain', 'down'],
     // beyond the painted band
-    [-92, -120, 'grain', 'down', { move: 0.45 }], [-90, -160, 'cargo', 'down'], [205, 110, 'grain', 'up'], [214, 160, 'cargo', 'up', { move: 0.3 }], [100, 30, 'small', 'down', { move: 0.6 }],
+    [-92, -120, 'grain', 'down', { move: 0.45, sail: 'set' }], [-90, -160, 'cargo', 'down'], [205, 110, 'grain', 'up', { sail: 'furled' }], [214, 160, 'cargo', 'up', { move: 0.3 }], [100, 30, 'small', 'down', { move: 0.6 }],
     // s14–s15 – the countryside stream
     [366.5, 9, 'small', 'down', { stream: true }], [330, 30, 'small', 'down', { stream: true }],
   ];
@@ -456,7 +468,10 @@ export function buildPlan(seed = 20261119) {
     [-356, -5.5, 'umbrella'], [-354.3, -9.5, 'umbrella'], [-350, -10, 'umbrella'], [-315, 12, 'umbrella'], [-340, -6, 'table'], [-352, 11, 'awning'], [-302, 9, 'table'],
     [-206, -1, 'awning'], [-222, 2.6, 'table'], [-218, 2.6, 'table'], [-214, 2.6, 'table'], [-182, -27, 'awning'], [-196.6, -7.5, 'umbrella'], [-201.4, -4, 'umbrella'], [-120, 8, 'table'],
     [-33.5, -2, 'awning'], [-28, -2.5, 'awning'], [-22.8, -6.6, 'umbrella'], [-18, -8, 'awning'], [-10.3, -5.8, 'umbrella'], [-17, 7, 'umbrella'], [-13.5, 6, 'umbrella'], [-38, 4, 'table'],
-    [5, 6.5, 'umbrella', -0.3], [178, -14, 'umbrella', 0.3], [186, -16, 'table', 0.2]]) plan.stalls.push({ x, z, rot, kind });
+    [5, 6.5, 'umbrella', -0.3], [178, -14, 'umbrella', 0.3], [186, -16, 'table', 0.2]]) {
+    const [wares, goods] = STALL_STOCK[plan.stalls.length % STALL_STOCK.length];
+    plan.stalls.push({ x, z, rot, kind, wares, goods });
+  }
   plan.props = [
     { type: 'well', x: -362, z: -2.5 },
     { type: 'caiLouSolo', x: -36.5, z: 9, rot: Math.PI }, // wine flag pole near 十千脚店

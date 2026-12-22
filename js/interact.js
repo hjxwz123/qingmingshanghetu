@@ -33,10 +33,6 @@ const ROLE_LINES = {
   vendor: ['新出炉的，热乎着呢！', '客官看看，便宜卖了。', '尝一个？不好吃不要钱。'],
   tracker: ['嘿哟——嘿哟——', '这船逆水，得拉到码头。'],
 };
-const STALL_GOODS = [
-  [['炊饼', 3], ['羊肉包子', 6], ['胡饼', 4]], [['鲜果一兜', 8], ['枣儿', 5]], [['香饮子', 6], ['甘豆汤', 4]], [['煎鱼', 10], ['糍糕', 4]],
-  [['糖果子', 5], ['麻团', 3]], [['草鞋', 15], ['竹篮', 20]], [['灯笼', 25], ['蜡烛', 10]], [['纸钱', 8], ['柳枝', 2]],
-];
 const SHOPS = {
   tavern: { who: '酒保', items: [['新酒一角', 60], ['羊肉一盘', 80], ['下酒菜', 30], ['茶饭', 20]], sit: true },
   jiaodian: { who: '酒保', items: [['酒一角', 30], ['小菜', 15], ['面一碗', 12]], sit: true },
@@ -69,7 +65,7 @@ export class Interact {
       const c = Math.cos(b.rot || 0), s = Math.sin(b.rot || 0); const lz = b.d / 2 + 1.2;
       this.shops.push({ b, x: b.x + lz * s, z: b.z + lz * c, kind: shopKind(b, this.signText), name: b.name || (b.signs && b.signs[0] && this.signText[b.signs[0].id]) || '' });
     }
-    this.stalls = (world.plan.stalls || []).map((st, i) => ({ x: st.x, z: st.z, goods: STALL_GOODS[i % STALL_GOODS.length], night: st.night }));
+    this.stalls = world.plan.stalls || [];
     addEventListener('keydown', (e) => this.key(e));
     this.el.prompt.addEventListener('click', (e) => { e.stopPropagation(); if (this.target && !this.open) this.start(this.target); });
     this.renderPurse();
@@ -130,7 +126,7 @@ export class Interact {
     const h = this.DN.hours;
     if (t.type === 'npc') {
       const a = t.a; this.npc = a; a.talkT = 1; const role = this.roleOf(a);
-      if (a.bow && a.mode !== 'boat' && a.mode !== 'ride' && a.clip !== 'sit') { a.gesture = a.bow; a.gestureT = Math.min(3.2, (this.W.crowd.P && this.W.crowd.P.motion && this.W.crowd.P.motion.seconds[a.bow]) || 3); } // greets with a bow
+      if (a.bow && a.mode !== 'boat' && a.mode !== 'ride' && a.clip !== 'sit') { a.gesture = a.bow; a.gestureT = a.gestureDuration = Math.min(3.2, (this.W.crowd.P && this.W.crowd.P.motion && this.W.crowd.P.motion.seconds[a.bow]) || 3); } // greets with a bow
       const who = { watch: '更夫', boat: '船家', tracker: '纤夫', rider: '行客', child: '小童', woman: '妇人', elder: '老汉', merchant: '客商', scholar: '士人', porter: '脚夫', laborer: '力夫', tavern: '酒保', vendor: '小贩' }[role] || '路人';
       const line = () => `${greet(h)}${pick(ROLE_LINES[role] || ROLE_LINES.merchant)}`;
       const opts = [['再聊两句', () => { this.el.say.textContent = pick(ROLE_LINES[role] || ROLE_LINES.merchant); }]];
@@ -144,7 +140,7 @@ export class Interact {
   }
   nearStall(a) { let best = this.stalls[0], bd = 1e9; for (const s of this.stalls) { const d = Math.hypot(s.x - a.x, s.z - a.z); if (d < bd) { bd = d; best = s; } } return best; }
   askWay() {
-    const P = this.player.pos; const npc = this.npc; const opts = LANDMARKS.map((L) => [L.n, () => { const dx = L.x - P.x, dz = L.z - P.z; const d = Math.hypot(dx, dz); const li = d < 25 ? `${L.n}？就在跟前了。` : `${L.n}啊，往${dirWord(dx, dz)}走，${d < 120 ? '不远，' + Math.round(d / 1.6) + '步路' : '约莫' + (d / 576).toFixed(1).replace(/\.0$/, '') + '里地'}。${L.d}。`; this.el.say.textContent = li; if (npc && npc.guide) { npc.gesture = npc.guide; npc.gestureT = Math.min(3.5, (this.W.crowd.P && this.W.crowd.P.motion && this.W.crowd.P.motion.seconds[npc.guide]) || 3); } }]);
+    const P = this.player.pos; const npc = this.npc; const opts = LANDMARKS.map((L) => [L.n, () => { const dx = L.x - P.x, dz = L.z - P.z; const d = Math.hypot(dx, dz); const li = d < 25 ? `${L.n}？就在跟前了。` : `${L.n}啊，往${dirWord(dx, dz)}走，${d < 120 ? '不远，' + Math.round(d / 1.6) + '步路' : '约莫' + (d / 576).toFixed(1).replace(/\.0$/, '') + '里地'}。${L.d}。`; this.el.say.textContent = li; if (npc && npc.guide) { npc.gesture = npc.guide; npc.gestureT = npc.gestureDuration = Math.min(3.5, (this.W.crowd.P && this.W.crowd.P.motion && this.W.crowd.P.motion.seconds[npc.guide]) || 3); } }]);
     opts.push(['谢过', () => this.close()]); this.show('问路', '客官要去哪儿？', opts);
   }
   stallMenu(st, who) {

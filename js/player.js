@@ -150,6 +150,7 @@ export class Player {
   }
   teleport(x, z, yaw = null, high = false) {
     const [px, py, pz] = this.findSpot(x, z, high);
+    this.avatarYaw = (yaw ?? this.yaw) + Math.PI;
     this.pos.set(px, py, pz); this.vy = 0; if (yaw != null) this.yaw = yaw; this.pitch = 0;
   }
   update(dt) {
@@ -162,13 +163,14 @@ export class Player {
     if (this.sitting) { fx = 0; fz = 0; }
     const l = Math.hypot(fx, fz); const run = !this.fly && (k.ShiftLeft || k.ShiftRight || (this.joy && Math.hypot(this.joy.x - this.joy.x0, this.joy.y - this.joy.y0) > 90));
     const fast = this.fly && (k.KeyR || k.ControlLeft);
-    const target = l > 0 ? (this.fly ? (fast ? 30 : 10) : run ? 6.0 : 2.1) : 0;
+    const target = l > 0 ? (this.fly ? (fast ? 30 : 10) : run ? 6.0 : 1.5) : 0;
     this.speed = lerp(this.speed, target, 1 - Math.exp(-dt * 8));
     if (l > 0) { fx /= l; fz /= l; }
     const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw);
     // forward = -z rotated by yaw
     const vx = (fx * cy - fz * sy) * this.speed, vz = (-fx * sy - fz * cy) * this.speed;
     const p = this.pos;
+    const startX = p.x, startZ = p.z;
     const tryMove = (nx, nz) => {
       if (this.fly) { if (this.blockedAt(nx, nz, p.y) && !this.blockedAt(nx, nz, p.y + 1.2)) { p.y += 1.2; } if (this.blockedAt(nx, nz, p.y)) return false; p.x = clamp(nx, -2250, 2250); p.z = clamp(nz, -2150, 2150); return true; }
       if (this.blockedAt(nx, nz, p.y) || Math.abs(nx) > 2250 || Math.abs(nz) > 2150) return false;
@@ -196,11 +198,19 @@ export class Player {
     } else if (this.vy > 0 || p.y > gr.g + 0.05) { this.vy -= 13 * dt; p.y += this.vy * dt; if (p.y <= gr.g) { p.y = gr.g; this.vy = 0; this.onGround = true; } else this.onGround = false; }
     else { p.y = gr.g; this.vy = 0; this.onGround = true; }
     // animation
-    const moving = this.speed > 0.15;
-    // gait: one cycle per 1.0 m walking, 2.8 m running; idle breathing otherwise
-    const clipName = this.sitting ? 'sit' : this.fly && !this.onGround ? 'idle' : this.speed > 3.2 ? 'run' : moving ? 'walk' : 'idle';
-    if (clipName !== this.clipName) { this.clipName = clipName; this.gait = 0; }
-    this.gait = (this.gait || 0) + dt * (clipName === 'run' ? this.speed / 2.8 : clipName === 'walk' ? this.speed / (this.walkCycle || 1.0) : 0.12);
+    const dx = p.x - startX, dz = p.z - startZ;
+    const distance = Math.hypot(dx, dz);
+    const groundSpeed = dt > 0 ? distance / dt : 0;
+    const moving = groundSpeed > 0.05;
+    this.avatarYaw ??= this.yaw + Math.PI;
+    if (moving) {
+      const turn = Math.atan2(dx, dz) - this.avatarYaw;
+      this.avatarYaw += clamp(Math.atan2(Math.sin(turn), Math.cos(turn)), -8 * dt, 8 * dt);
+    }
+    const clipName = this.sitting ? 'sit' : this.fly && !this.onGround ? 'idle' : groundSpeed > 3.2 ? 'run' : moving ? 'walk' : 'idle';
+    this.clipName = clipName;
+    const advance = clipName === 'run' ? distance / 2.8 : clipName === 'walk' ? distance / this.avatar.walkStride : dt * 0.12;
+    this.gait = ((this.gait || 0) + advance) % 1;
     this.phase = this.gait * Math.PI * 2;
     this.bob = moving && this.onGround ? Math.sin(this.phase * 2) * (clipName === 'run' ? 0.05 : 0.03) * Math.min(1, this.speed / 2) : this.bob * 0.9;
     // camera
@@ -222,6 +232,6 @@ export class Player {
       cam.rotation.set(this.pitch - 0.08, this.yaw, 0, 'YXZ');
     }
     const amp = Math.min(1, this.speed / 2.2) * (this.onGround ? 1 : 0.2);
-    this.avatar.set(p.x, p.y, p.z, this.yaw + Math.PI, amp, this.onGround ? this.clipName : 'idle', this.gait);
+    this.avatar.set(p.x, p.y, p.z, this.sitting ? this.yaw + Math.PI : this.avatarYaw, amp, this.onGround ? this.clipName : 'idle', this.gait, dt);
   }
 }

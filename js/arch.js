@@ -1,9 +1,10 @@
 import * as THREE from './three.js';
 import { MeshBuilder, RNG, lin, mixc, mulc, jitter, clamp, lerp, smoothstep, TAU } from './util.js';
+import { parasol, stallAwning, vendorBench, wares, bambooBlind } from './market.js';
 import { WATER_Y } from './layout.js';
 
 // texture repeats per meter for each material
-const UVS = { roof: 1 / 1.6, thatch: 0.55, wood: 0.75, plaster: 0.45, earth: 0.4, brick: 1.0, cloth: 0.7, mat: 0.6, lattice: 1, sign: 1, dark: 0.5, glow: 1 };
+const UVS = { roof: 1 / 1.6, thatch: 0.55, wood: 0.75, plaster: 0.45, earth: 0.4, brick: 1.0, cloth: 0.7, mat: 0.6, lattice: 1, sign: 1, dark: 0.5, glow: 1, glaze: 1 };
 export const MAT_KEYS = Object.keys(UVS);
 
 // lanterns and lit interiors: positions of every light source, for the dynamic light pool
@@ -12,8 +13,24 @@ export function lantern(K, x, y, z, col = [1.0, 0.84, 0.55], r = 0.2, cord = 0.3
   K.wood.cyl([x, y + r * 1.22, z], [x, y + r * 1.22 + cord, z], 0.007, 0.007, 3, [0.3, 0.26, 0.22]);
   K.wood.cyl([x, y + r * 1.02, z], [x, y + r * 1.24, z], r * 0.42, r * 0.42, 8, [0.25, 0.2, 0.17]);
   K.wood.cyl([x, y - r * 1.24, z], [x, y - r * 1.02, z], r * 0.38, r * 0.38, 8, [0.25, 0.2, 0.17]);
-  K.glow.sphere(x, y, z, r, 10, 8, col, 1.25);
-  const v = new THREE.Vector3(x, y, z); if (K.glow.m) v.applyMatrix4(new THREE.Matrix4().fromArray(K.glow.m)); LIGHTS.push({ x: v.x, y: v.y, z: v.z, c: col });
+  K.glow.sphere(x, y, z, r, 16, 10, col, 1.25);
+  if (r >= 0.14) {
+    const detail = Kit.detail(K);
+    const frame = [0.71, 0.48, 0.28];
+    for (let i = 0; i < 8; i++) {
+      const angle = TAU * i / 8;
+      const rib = [];
+      for (let k = 0; k <= 8; k++) {
+        const phi = 0.38 + (Math.PI - 0.76) * k / 8;
+        const breadth = r * Math.sin(phi);
+        rib.push([x + Math.cos(angle)*breadth, y + r*1.25*Math.cos(phi), z + Math.sin(angle)*breadth, r*0.026]);
+      }
+      detail.wood.tube(rib, 4, frame);
+    }
+    detail.cloth.lathe(x, y - r*2.0, z, [[r*0.14, 0], [r*0.12, r*0.22], [r*0.048, r*0.61],
+      [r*0.105, r*0.65], [r*0.048, r*0.77]], 8, [0.60, 0.14, 0.07]);
+  }
+  const v = new THREE.Vector3(x, y, z); if (K.glow.m) v.applyMatrix4(new THREE.Matrix4().fromArray(K.glow.m)); LIGHTS.push({ x: v.x, y: v.y, z: v.z, c: col, radius: r });
 }
 export function makeMaterials(T, signTex, uGlow = { value: 0 }) {
   const std = (o) => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0, ...o });
@@ -25,6 +42,7 @@ export function makeMaterials(T, signTex, uGlow = { value: 0 }) {
   lat.customProgramCacheKey = () => 'qmlattice';
   return {
     glow,
+    glaze: std({ roughness: 0.25 }),
     roof: std({ map: T.roof.map, normalMap: T.roof.normalMap, roughnessMap: T.roof.arm || null, aoMap: T.roof.arm || null, aoMapIntensity: 0.8, roughness: T.roof.arm ? 1 : 0.8, normalScale: new THREE.Vector2(1.3, 1.3) }),
     thatch: std({ map: T.thatch.map, normalMap: T.thatch.normalMap, roughnessMap: T.thatch.arm || null, aoMap: T.thatch.arm || null, roughness: T.thatch.arm ? 1 : 0.97, normalScale: new THREE.Vector2(1.5, 1.5) }),
     wood: std({ map: T.wood.map, normalMap: T.wood.normalMap, roughnessMap: T.wood.arm || null, aoMap: T.wood.arm || null, aoMapIntensity: 0.7, roughness: T.wood.arm ? 1 : 0.78 }),
@@ -40,23 +58,57 @@ export function makeMaterials(T, signTex, uGlow = { value: 0 }) {
 }
 
 export class Kit {
-  constructor(cellX = 120, cellZ = 200) { this.cx = cellX; this.cz = cellZ; this.cells = new Map(); }
+  constructor(cellX = 120, cellZ = 200) {
+    this.cx = cellX; this.cz = cellZ;
+    this.cells = new Map();
+    this.steamSources = [];
+    this.detailCells = new Map();
+  }
   at(x, z) {
     const i = Math.floor((x + 520) / this.cx), j = Math.floor((z + 320) / this.cz); const k = i * 100 + j;
     let c = this.cells.get(k);
-    if (!c) { c = {}; for (const m of MAT_KEYS) { const b = new MeshBuilder(null, 256); b.uvScale = UVS[m]; c[m] = b; } this.cells.set(k, c); }
+    if (!c) { c = { kit: this }; for (const m of MAT_KEYS) { const b = new MeshBuilder(null, 256); b.uvScale = UVS[m]; c[m] = b; } this.cells.set(k, c); }
     return c;
   }
   static push(c, x, y, z, ry) { for (const m of MAT_KEYS) c[m].pushTR(x, y, z, ry); }
   static pushM(c, m4) { for (const m of MAT_KEYS) c[m].push(m4); }
   static pop(c) { for (const m of MAT_KEYS) c[m].pop(); }
-  build(materials, group) {
+  // Close-up fittings share material batches within a small area of town.
+  static detail(c) {
+    const matrix = c.wood.m;
+    const key = Math.floor((matrix?.[12] || 0)/32) + ',' + Math.floor((matrix?.[14] || 0)/32);
+    const cells = c.kit.detailCells;
+    let cell = cells.get(key);
+    if (!cell) {
+      cell = {};
+      for (const material of ['wood', 'cloth', 'mat', 'dark', 'glaze']) {
+        cell[material] = new MeshBuilder(null, 64);
+        cell[material].uvScale = UVS[material];
+      }
+      cells.set(key, cell);
+    }
+    for (const b of Object.values(cell)) b.m = matrix;
+    return cell;
+  }
+  build(materials, group, details = []) {
     let tris = 0;
-    for (const c of this.cells.values()) for (const m of MAT_KEYS) {
-      const b = c[m]; if (b.empty) continue;
-      const mesh = new THREE.Mesh(b.toGeometry(), materials[m]);
-      mesh.castShadow = m !== 'sign' && m !== 'lattice' && m !== 'dark' && m !== 'glow'; mesh.receiveShadow = true; mesh.matrixAutoUpdate = false;
-      tris += b.ni / 3; group.add(mesh);
+    const addCell = (cell, parent) => {
+      for (const m of MAT_KEYS) {
+        const b = cell[m];
+        if (!b || b.empty) continue;
+        const mesh = new THREE.Mesh(b.toGeometry(), materials[m]);
+        mesh.castShadow = !['sign', 'lattice', 'dark', 'glow'].includes(m);
+        mesh.receiveShadow = true; mesh.matrixAutoUpdate = false;
+        tris += b.ni / 3; parent.add(mesh);
+      }
+    };
+    for (const cell of this.cells.values()) addCell(cell, group);
+    for (const cell of this.detailCells.values()) {
+      const batch = new THREE.Group();
+      addCell(cell, batch);
+      if (batch.children.length === 0) continue;
+      group.add(batch);
+      details.push({ batch, bounds: new THREE.Box3().setFromObject(batch) });
     }
     return tris;
   }
@@ -70,6 +122,50 @@ const C = {
 };
 
 // ---------------------------------------------------------------- roofs
+// Barrel tile ends expose a hollow half-round lip above the rafter tails.
+function eaveTiles(K, halfWidth, halfDepth, sign, heightAt, inset) {
+  const count = Math.floor((2 * halfWidth - 0.5) / 0.38);
+  const clay = lin(0x5c605d), lip = lin(0x747773);
+  for (let i = 0; i < count; i++) {
+    const x = (i - (count - 1) / 2) * 0.38;
+    // Shorten the outer tiles where the hip turns.
+    const run = Math.min(inset, halfWidth - Math.abs(x) - 0.08);
+    const tile = (angle, radius, q) => [x + Math.cos(angle)*radius,
+      heightAt(x, q) + Math.sin(angle)*radius + 0.015, sign*(halfDepth - q)];
+    for (let j = 0; j < 6; j++) {
+      const a = j*Math.PI/6, b = (j+1)*Math.PI/6;
+      const face = (P, col) => sign > 0 ? K.dark.quad(...P, col) : K.dark.quad(...P.reverse(), col);
+      face([tile(a, 0.094, run), tile(a, 0.094, -0.11), tile(b, 0.094, -0.11), tile(b, 0.094, run)].reverse(), clay);
+      face([tile(a, 0.071, -0.11), tile(a, 0.094, -0.11), tile(b, 0.094, -0.11), tile(b, 0.071, -0.11)], lip);
+    }
+    if (i % 2 === 0) K.wood.beam([x, heightAt(x, run) - 0.23, sign*(halfDepth-run)],
+      [x, heightAt(x, 0) - 0.23, sign*halfDepth], 0.095, 0.12, C.woodDark);
+  }
+}
+
+function ridgeFinial(K, x, y, sign) {
+  // The flared, notched tail is a closed relief with a raised centre rib.
+  const outline = [[-0.43, 0.05], [0.26, 0.05], [0.43, 0.32], [0.41, 0.60],
+    [0.23, 0.89], [0.32, 1.26], [0.51, 1.49], [0.16, 1.39], [-0.08, 1.12],
+    [-0.19, 0.81], [-0.32, 0.97], [-0.36, 0.69], [-0.27, 0.43], [-0.49, 0.35]];
+  const points = outline.map(([u, v]) => new THREE.Vector2(u, v));
+  const triangles = THREE.ShapeUtils.triangulateShape(points, []);
+  const P = (i, side) => [x + sign*outline[i][0], y + outline[i][1], side*0.155];
+  const glaze = lin(0x4e5551), edge = lin(0x686f66);
+  for (const side of [-1, 1]) {
+    for (const [a, b, c] of triangles) {
+      if (sign*side > 0) K.dark.tri(P(a, side), P(b, side), P(c, side), glaze);
+      else K.dark.tri(P(c, side), P(b, side), P(a, side), glaze);
+    }
+    const rib = [[-0.24, 0.28, 0.065], [0.09, 0.49, 0.074], [0.02, 0.86, 0.046], [0.21, 1.27, 0.018]];
+    K.dark.tube(rib.map(([u,v,r]) => [x + sign*u, y + v, side*0.16, r]), 7, edge);
+  }
+  for (let i = 0; i < outline.length; i++) {
+    const j = (i+1) % outline.length;
+    const p = [P(i, -1), P(j, -1), P(j, 1), P(i, 1)];
+    K.dark.quad(...(sign > 0 ? p : p.reverse()), edge);
+  }
+}
 // Builds a curved roof in local coords. w,d = wall rectangle; type gable|hip|xieshan; mat roof|thatch.
 export function roof(K, r) {
   const thatch = r.mat === 'thatch';
@@ -103,6 +199,9 @@ export function roof(K, r) {
       P(i, 0, a, 0); P(i + 1, 0, b, 0);
       if (sz > 0) Bu.quad([a[0], a[1] - th, a[2]], [b[0], b[1] - th, b[2]], [b[0], b[1], b[2]], [a[0], a[1], a[2]], thatch ? soff : C.woodDark);
       else Bu.quad([b[0], b[1] - th, b[2]], [a[0], a[1] - th, a[2]], [a[0], a[1], a[2]], [b[0], b[1], b[2]], thatch ? soff : C.woodDark);
+    }
+    if (r.chiwen && !thatch) {
+      eaveTiles(Kit.detail(K), X, Z, sz, (x, q) => yq(q) + lift(x, sz*(Z-q)), Math.min(0.95, r.o));
     }
     // gable / xieshan side edge strip along x = ±m (rows whose edge is vertical-ish)
     if (type !== 'hip') {
@@ -166,11 +265,15 @@ export function roof(K, r) {
     else K.thatch.sphere(0, yR, 0, 0.45, 6, 4, mulc(C.thatchUnder, 1.4));
   } else {
     const rc = C.ridge;
-    if (Rr > 0.2) K.roof.box(0, yR - 0.18, 0, 2 * Rr + (type === 'gable' ? 0.2 : 0.5), 0.55, 0.38, rc);
+    if (Rr > 0.2) {
+      const length = 2*Rr + (type === 'gable' ? 0.20 : 0.50);
+      K.dark.box(0, yR-0.15, 0, length, 0.31, 0.35, lin(0x4c504e));
+      K.dark.cyl([-length/2, yR+0.16, 0], [length/2, yR+0.16, 0], 0.18, 0.18, 12, lin(0x626665), true);
+    }
     // ridge-end ornaments
     for (const sx of [1, -1]) {
       const xe = sx * (Rr + (type === 'gable' ? 0.0 : 0.15));
-      if (r.chiwen) { K.roof.box(xe, yR, 0, 0.32, 1.0, 0.55, rc); K.roof.box(xe - sx * 0.18, yR + 0.75, 0, 0.3, 0.45, 0.42, rc); }
+      if (r.chiwen) ridgeFinial(K, xe, yR, sx);
       else K.roof.box(xe, yR + 0.2, 0, 0.28, 0.42, 0.4, rc);
     }
     // hip ridges
@@ -219,7 +322,11 @@ export function table(K, x, z, ry, rng, withBench = true) {
   for (const [lx, lz] of [[-0.55, -0.3], [0.55, -0.3], [0.55, 0.3], [-0.55, 0.3]]) { const p = T(lx, lz); K.wood.box(p[0], 0, p[1], 0.06, 0.74, 0.06, wc); }
   if (withBench) for (const lz of [-0.62, 0.62]) { const p = T(0, lz); K.wood.boxR(p[0], 0.43, p[1], 1.2, 0.05, 0.24, ry, wc); for (const lx of [-0.5, 0.5]) { const q = T(lx, lz); K.wood.box(q[0], 0, q[1], 0.05, 0.43, 0.18, wc); } }
   // a bowl or jug
-  if (rng.chance(0.7)) K.plaster.lathe(x, 0.8, z, [[0, 0], [0.08, 0.01], [0.1, 0.06], [0.0, 0.06]], 6, [0.55, 0.5, 0.45]);
+  if (withBench && rng.chance(0.7)) {
+    Kit.push(K, x, 0.8, z, ry);
+    wares(Kit.detail(K), 0, 0, 0, 1.15, 0.64, rng, 'tea');
+    Kit.pop(K);
+  }
 }
 function jar(K, x, y, z, s, col) { K.earth.lathe(x, y, z, [[0, 0], [0.18 * s, 0.02], [0.27 * s, 0.25 * s], [0.25 * s, 0.5 * s], [0.13 * s, 0.62 * s], [0.14 * s, 0.7 * s], [0, 0.7 * s]], 8, col || [0.55, 0.42, 0.32]); }
 function basket(K, x, y, z, r, h, col) { K.mat.lathe(x, y, z, [[0, 0], [r * 0.8, 0.01], [r, h], [r * 0.95, h], [0, h * 0.7]], 8, col || [0.9, 0.85, 0.7]); }
@@ -246,7 +353,7 @@ export function caiLou(K, W, H, zf, rng) {
     for (let i = 0; i <= nP; i++) {
       const x = -W / 2 + (i * W) / nP, h = heights[i];
       const col = i % 3 === 0 ? mulc(C.red, 0.85) : C.wood;
-      pole([x, -0.3, pz], [x, h, pz], col, i === 0 || i === nP ? 0.14 : 0.08);
+      pole([x, Math.abs(x) < W/2-1 ? 3.50 : -0.30, pz], [x, h, pz], col, i === 0 || i === nP ? 0.14 : 0.08);
       // decorated tips
       K.cloth.box(x, h - 0.1, pz, 0.22, 0.32, 0.22, reds[(i + (pz > zf ? 1 : 0)) % 3]);
       pole([x, h + 0.2, pz], [x + rng.range(-0.15, 0.15), h + 0.75, pz], C.woodDark, 0.04);
@@ -268,9 +375,33 @@ export function caiLou(K, W, H, zf, rng) {
   }
   // tie the two planes
   for (let i = 0; i <= nP; i += 2) { const x = -W / 2 + (i * W) / nP; for (let y = 3.6; y < heights[i] - 0.3; y += 1.44) pole([x, y, zf], [x, y, zf + 1.05], C.wood, 0.06); }
-  // lintel cloth band over the doorway and colored festoons
-  K.cloth.box(0, 3.35, zf - 0.05, W - 1.6, 0.42, 0.06, [1.35, 0.35, 0.3]);
-  for (let k = 0; k < 3; k++) { const y = 4.6 + k * 1.3; if (y > H - 0.6) break; K.cloth.box(0, y, zf - 0.06, W * (0.7 - k * 0.15), 0.18, 0.05, reds[k % 3]); }
+  // Silk swags drape from the upright poles. Keep the centre clear for
+  // the wine shop's suspended plaque and the doorway beneath it.
+  const silk = lin(0xb35a44), lining = lin(0xdbb780), green = lin(0x53776b);
+  for (const side of [-1, 1]) {
+    for (let tier = 0; tier < 2; tier++) {
+      const dye = tier ? green : silk;
+      const point = (t, v) => {
+        const dip = Math.sin(Math.PI*t);
+        return [side*W*(0.055 + t*0.445),
+          lerp(H*(0.84-tier*0.16), H*(0.60-tier*0.11), t) - dip*(0.9+0.28*v) - 0.22*v,
+          zf+1.15 + dip*(0.13+0.05*Math.sin(t*Math.PI*10)) + 0.04*v];
+      };
+      for (let i = 0; i < 16; i++) {
+        const a = i/16, b = (i+1)/16;
+        K.cloth.quad(point(a,0.82), point(b,0.82), point(b,0), point(a,0), dye);
+        K.cloth.quad(point(a,1), point(b,1), point(b,0.82), point(a,0.82), lining);
+      }
+    }
+    const x = side*(W/2-0.28), top = H*0.60;
+    for (let j = 0; j < 6; j++) {
+      const tail = (k, end) => [x+side*(0.19*Math.sin(k*0.75)+end*0.26),
+        top-k*0.32-end*(k/6)*0.14, zf+1.18+0.12*Math.sin(k*1.0)];
+      K.cloth.quad(tail(j+1,0),tail(j+1,1),tail(j,1),tail(j,0),silk);
+    }
+    lantern(K, x-side*0.21, 4.1, zf+1.07, [1.0,0.69,0.30],0.28,0.33);
+  }
+  K.wood.box(0,3.35,zf+1.05,W+0.12,0.18,0.17,C.red);
   return heights;
 }
 
@@ -399,7 +530,12 @@ export function buildHouse(kit, b, ctx) {
     }
     // front
     const zF = d / 2;
-    const latt = (x0, x1, ya, yb, paper) => K.lattice.quad([x0, ya, zF + 0.13], [x1, ya, zF + 0.13], [x1, yb, zF + 0.13], [x0, yb, zF + 0.13], C.white, paper ? [0.5, 0, 1, 1] : [0, 0, 0.5, 1]);
+    const latt = (x0, x1, ya, yb, paper) => {
+      K.lattice.quad([x0, ya, zF + 0.13], [x1, ya, zF + 0.13], [x1, yb, zF + 0.13], [x0, yb, zF + 0.13], C.white, paper ? [0.5, 0, 1, 1] : [0, 0, 0.5, 1]);
+      const detail = Kit.detail(K);
+      for (const x of [x0, (x0 + x1)/2, x1]) detail.wood.box(x, ya, zF + 0.14, 0.065, yb-ya, 0.075, woodC);
+      detail.wood.box((x0+x1)/2, ya + (yb-ya)*0.7, zF + 0.15, x1-x0, 0.048, 0.075, woodC);
+    };
     if (front === 'open' || front === 'shutters') {
       // interior: dark floor, shaded back wall
       K.wood.box(0, y0, 0, w - 0.3, 0.05, d - 0.3, mulc(C.woodDark, 0.55));
@@ -528,6 +664,13 @@ export function buildHouse(kit, b, ctx) {
     const np = w > 9 ? 3 : 2;
     for (let i = 0; i < np; i++) { const x = lerp(xa + 0.1, xb - 0.1, i / (np - 1)); K.wood.cyl([x, -drop, d / 2 + aw], [x, yb, d / 2 + aw], 0.05, 0.045, 5, C.woodDark); }
   }
+  if (b.id && b.tables > 0 && (openFront || b.type === 'pavilion') && nb >= 3) {
+    const top = Y0+colH-0.31;
+    for (const side of [-1,1]) {
+      const x = side*(w-bw)/2;
+      bambooBlind(K,x,top,d/2+0.16,bw-0.27,Math.min(colH-2.03,side>0 ? 0.92 : 0.49));
+    }
+  }
   if (b.tables > 0) {
     const inside = b.front === 'open' && !b.awning && rng.chance(0.5); b._tablesInside = inside || b.type === 'pavilion'; b._floorTop = floorTop;
     for (let i = 0; i < b.tables; i++) {
@@ -613,11 +756,7 @@ function world(b, lx, lz, hw, hd, gy, h = null, kind = 'prop') {
 }
 
 export function umbrellaAt(K, x, z, rng, y0 = 0, r = 1.7) {
-  K.wood.cyl([x, y0, z], [x, 2.75, z], 0.045, 0.04, 5, C.woodDark);
-  const col = jitter(rng.chance(0.5) ? [0.92, 0.84, 0.66] : [0.8, 0.72, 0.55], rng, 0.08);
-  K.mat.lathe(x, 2.3, z, [[r, 0], [r * 0.75, 0.28], [r * 0.35, 0.5], [0.05, 0.62]], 14, col);
-  // ribs
-  for (let i = 0; i < 8; i++) { const a = (i / 8) * TAU; K.wood.beam([x, 2.86, z], [x + Math.cos(a) * r, 2.28, z + Math.sin(a) * r], 0.025, 0.025, C.woodDark); }
+  parasol(K, x, y0, z, 2.30, r, rng);
 }
 export function wheel(K, x, y, z, r, ry, rng) {
   const c = Math.cos(ry), s = Math.sin(ry); const N = 12;
@@ -631,12 +770,19 @@ export function buildStall(kit, st, ctx) {
   const K = kit.at(st.x, st.z); const rng = new RNG((st.x * 1000 + st.z * 37) | 0);
   const gy = ctx.heightAt(st.x, st.z);
   Kit.push(K, st.x, gy, st.z, st.rot || 0);
-  if (st.kind === 'umbrella') { umbrellaAt(K, 0, 0, rng, -0.3, rng.range(1.5, 2.0)); K.wood.box(0.5, 0, 0.2, 1.3, 0.75, 0.7, mulc(C.wood, 0.7)); goods(K, 0.5, 0.75, 0.2, 1.2, 0.6, rng); }
-  else if (st.kind === 'awning') {
-    for (const [px, pz] of [[-1.2, -0.9], [1.2, -0.9], [1.2, 0.9], [-1.2, 0.9]]) K.wood.cyl([px, -0.3, pz], [px, pz < 0 ? 2.5 : 2.2, pz], 0.04, 0.04, 5, C.woodDark);
-    K.mat.quad([-1.4, 2.2, 1.0], [1.4, 2.2, 1.0], [1.4, 2.52, -1.0], [-1.4, 2.52, -1.0], jitter([0.9, 0.84, 0.7], rng, 0.1));
-    K.wood.box(0, 0, 0.2, 2.2, 0.78, 0.8, mulc(C.wood, 0.7)); goods(K, 0, 0.78, 0.2, 2.0, 0.7, rng);
-  } else { table(K, 0, 0, 0, rng, false); goods(K, 0, 0.78, 0, 1.1, 0.6, rng); basket(K, 0.9, 0, 0.5, 0.25, 0.3); }
+  if (st.kind === 'umbrella') {
+    umbrellaAt(K, 0, -0.34, rng, -0.3, rng.range(1.5, 2.0));
+    vendorBench(K, 0.5, 0, 0.2, 1.3, 0.7, 0.75, rng, st.wares);
+  } else if (st.kind === 'awning') {
+    for (const px of [-1.2, 1.2]) for (const pz of [-0.9, 0.9]) {
+      K.wood.cyl([px, -0.3, pz], [px, pz < 0 ? 2.49 : 2.18, pz], 0.05, 0.04, 8, C.woodDark);
+    }
+    stallAwning(K, 2.8, 2.0, 2.52, 2.20, rng);
+    vendorBench(K, 0, 0, 0.2, 2.2, 0.8, 0.78, rng, st.wares);
+  } else {
+    vendorBench(K, 0, 0, 0, 1.25, 0.72, 0.80, rng, st.wares);
+    basket(K, 0.9, 0, 0.5, 0.25, 0.3);
+  }
   if (st.x < -200 && rng.chance(0.45)) { K.wood.cyl([-0.9, -0.3, -0.5], [-0.9, 2.2, -0.5], 0.03, 0.03, 4, C.woodDark); K.wood.beam([-0.9, 2.2, -0.5], [-0.4, 2.2, -0.5], 0.03, 0.03, C.woodDark); lantern(K, -0.4, 1.85, -0.5, [1.0, 0.84, 0.55], 0.14, 0.2); st.night = true; }
   Kit.pop(K);
   ctx.solids.push({ x: st.x, z: st.z, hw: 0.8, hd: 0.6, ry: st.rot || 0, y0: gy - 2, y1: gy + 2, kind: 'prop' });

@@ -306,7 +306,7 @@ export async function loadRBAnimals(base = 'assets/animals/') {
   try {
     const [meta, buf] = await Promise.all([fetch(base + 'animals.json').then((r) => r.json()), fetch(base + 'animals.bin').then((r) => r.arrayBuffer())]);
     const tl = (u, srgb) => new Promise((res) => new THREE.TextureLoader().load(u, (t) => { t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.anisotropy = 8; res(t); }, undefined, () => res(null)));
-    const tex = {}; await Promise.all(Object.entries(meta.species).map(async ([sp, S]) => { tex[sp] = { d: await tl(`${base}${S.tex}_d.jpg`, true), n: await tl(`${base}${S.tex}_n.jpg`, false) }; }));
+    const tex = {}; await Promise.all(Object.entries(meta.species).map(async ([sp, S]) => { tex[sp] = { d: await tl(`${base}${S.tex}_d.jpg`, true), n: S.hasNormal === false ? null : await tl(`${base}${S.tex}_n.jpg`, false) }; }));
     _rb = { meta, buf, tex };
   } catch (e) { _rb = null; }
   return _rb;
