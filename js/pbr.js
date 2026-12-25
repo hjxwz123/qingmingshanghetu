@@ -2,7 +2,13 @@ import * as THREE from './three.js';
 
 // Photo-scanned CC0 PBR sets (Poly Haven), 1k: <id>_d (albedo), <id>_n (OpenGL normal), <id>_a (AO / roughness / metal)
 const BASE = 'assets/tex/';
-const img = (url) => new Promise((res, rej) => { const i = new Image(); i.decoding = 'async'; i.onload = () => res(i); i.onerror = () => rej(new Error('texture failed: ' + url)); i.src = url; });
+// Weak machines get smaller textures: set `limit.size` before loading and larger images are scaled down.
+export const limit = { size: 4096 };
+export function shrink(i) {
+  const k = limit.size / Math.max(i.width, i.height); if (k >= 1) return i;
+  const c = document.createElement('canvas'); c.width = Math.round(i.width * k); c.height = Math.round(i.height * k); const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(i, 0, 0, c.width, c.height); return c;
+}
+const img = (url) => new Promise((res, rej) => { const i = new Image(); i.decoding = 'async'; i.onload = () => res(shrink(i)); i.onerror = () => rej(new Error('texture failed: ' + url)); i.src = url; });
 
 export async function loadPBR(ids, onProgress) {
   const out = {}; let done = 0; const total = ids.length * 3;

@@ -3,6 +3,7 @@ import { MeshBuilder, RNG, Polyline, lin, lerp, clamp, mulc } from './util.js';
 import { WATER_Y } from './layout.js';
 import { humanLibrary, HUMAN_TYPES } from './humans.js';
 import { animalLibrary, ANIMAL_TYPES } from './animals.js';
+import { strideFor } from './gait.js';
 
 // Rigid props (carts, sedan chairs) keep a simple vertex-coloured mesh; people and animals are skinned (humans.js / animals.js).
 const DK = lin(0x1c1815), WD = lin(0x7a6048), WH = [1, 1, 1];
@@ -128,7 +129,7 @@ const PAL = {
   trim: [0x2f3846, 0x3d342a, 0x5a4636, 0x2a2a2a, 0x4a3a2c, 0x6e3b2c, 0x384a3c],
   robe: [0xe4ded0, 0xd6d1c2, 0xa6b0b4, 0x4e5d72, 0x6a6458, 0xcbc2a8, 0x7e8b80, 0x9a8f7a, 0x3e4a5e],
   beizi: [0xc98f84, 0xd7c7a1, 0x9fb19b, 0xe0d6c4, 0xb3796e, 0x8fa3b5, 0xc6a77a, 0xa77f8e],
-  skirt: [0x7f4a44, 0x546b5e, 0x8b7d5c, 0x6a5a7a, 0xa98a6a, 0x5c4a3e, 0x8a3e36],
+  skirt: [0x7f4a44, 0x546b5e, 0x8b7d5c, 0x5e5458, 0xa98a6a, 0x5c4a3e, 0x8a3e36],
   donkey: [0x6d625a, 0x55504a, 0x8a7d70, 0x7a6e64], horse: [0x6b4a32, 0x8b6a4a, 0xcfc6b8, 0x3e2e22, 0x5a3a26], ox: [0x8a6a44, 0x9c7b52, 0x6e5438, 0xa8875c], camel: [0xb89a70, 0xa88a62, 0xc4a87e], pig: [0x2a2624, 0x3a3430], dog: [0x8a7458, 0xc8b8a0, 0x4a3e34],
   load: [0xc8b48a, 0xb8a47a, 0x9a8a68, 0x8a7a5a, 0x6e5a48], cover: [0xc8b48a, 0xb8a47a, 0x9a8a68], sedan: [0x6b2a20, 0x4a3a2a, 0x7a4a2a],
 };
@@ -178,7 +179,11 @@ export class Crowd {
       if (mat.userData.depth) m.customDepthMaterial = mat.userData.depth;
       scene.add(m); this.meshes[key] = m; m.userData.skinned = skinned;
     };
-    if (people) { const tc = {}; for (const a of this.agents) if (a.tpl) tc[a.tpl] = (tc[a.tpl] || 0) + 1; for (const [n, T] of Object.entries(people.templates)) { const cap = Math.max(1, tc[n] || 0); for (let l = 0; l < 3; l++) { mk(`${n}|${l}`, T.geoms[l], T.material, cap, true); if (l === 2) this.meshes[`${n}|${l}`].castShadow = false; } } }
+    if (people) { const tc = {}; for (const a of this.agents) if (a.tpl) tc[a.tpl] = (tc[a.tpl] || 0) + 1; for (const [n, T] of Object.entries(people.templates)) { const cap = Math.max(1, tc[n] || 0); for (let l = 0; l < 4; l++) mk(`${n}|${l}`, T.geoms[l], T.material, cap, true);
+        mk(`${n}|s`, T.geoms[2], T.material, cap, true); this.meshes[`${n}|3`].castShadow = false;
+        // the sharp near map needs people close by, the wide map those further off; people outside the view only cast shadows
+        const only = (key, near, wide, main = true) => { const m = this.meshes[key]; m.userData.shadowOnly = !main; m.onBeforeShadow = (r, o, c, sc) => { m.userData.n = m.userData.shadowOnly ? m.userData.count : m.count; m.count = (sc.right < 60 ? near : wide) ? m.userData.n : 0; }; m.onAfterShadow = () => { m.count = m.userData.shadowOnly ? 0 : m.userData.n; }; };
+        only(`${n}|0`, true, false); only(`${n}|2`, false, true); only(`${n}|s`, true, true, false); } }
     else for (const t of HUMAN_TYPES) { const cap = Math.max(1, count[t] || 0); for (let l = 0; l < 3; l++) mk(`${t}|${l}`, this.H.geoms[t][l], this.H.material, cap, true); }
     for (const t in ANIMAL_TYPES) { const cap = Math.max(1, count[t] || 0); const sp = ANIMAL_TYPES[t][0]; for (let l = 0; l < 2; l++) mk(`${t}|${l}`, this.A.geoms[t][l], this.A.species[sp].material, cap, true); mk(`${t}|m`, this.A.geoms[t][0], this.A.species[sp].material, cap, true); }
     // shell fur on the nearest animals: extra passes sharing the near mesh's geometry and instance transforms
@@ -186,7 +191,7 @@ export class Crowd {
     for (const t in ANIMAL_TYPES) { const base = this.meshes[`${t}|0`]; const sp = ANIMAL_TYPES[t][0]; for (const fm of this.A.species[sp].fur || []) { const fmesh = new THREE.InstancedMesh(base.geometry, fm, base.instanceMatrix.count); fmesh.instanceMatrix = base.instanceMatrix; fmesh.count = 0; fmesh.frustumCulled = false; fmesh.castShadow = false; fmesh.receiveShadow = true; fmesh.layers.set(1); scene.add(fmesh); this.furShells.push([fmesh, base]); } }
     const cartMat = figureMaterial(this.uTime, false);
     for (const t of CARTS) mk(`${t}|0`, cart(t === 'sedanW' ? 'sedanWillow' : t), cartMat, Math.max(1, count[t] || 0), false);
-    this.radius = Q >= 1 ? 200 : 120; this.lod0 = Q >= 1 ? 18 : 10; this.lod1 = Q >= 1 ? 60 : 38;
+    this.radius = Q >= 1 ? 200 : 120; this.lod0 = Q >= 1 ? 13 : 8; this.lod1 = Q >= 1 ? 38 : 26; this.lod2 = Q >= 1 ? 85 : 60; this.view = new THREE.Frustum(); this._ball = new THREE.Sphere();
     { const lg = new THREE.SphereGeometry(0.12, 10, 8); lg.scale(1, 1.25, 1); const lm = new THREE.MeshStandardMaterial({ color: 0x3a2a1a, emissive: 0xff9a48, emissiveIntensity: 1.8, roughness: 0.6 });
       this.lanternMesh = new THREE.InstancedMesh(lg, lm, 64); this.lanternMesh.count = 0; this.lanternMesh.frustumCulled = false; this.lanternMesh.layers.set(1); this.lanternMesh.visible = false; scene.add(this.lanternMesh); this.lanterns = []; }
     this._m = new THREE.Matrix4(); this._q = new THREE.Quaternion(); this._p = new THREE.Vector3(); this._s = new THREE.Vector3(1, 1, 1); this._e = new THREE.Euler();
@@ -306,9 +311,9 @@ export class Crowd {
       // colours by garment role: c1 main garment, c2 trousers / skirt, c3 trim, belt, cap
       if (type === 'woman') { c3 = col(rng, [0x5a3a34, 0x3e4a5e, 0x7a3a34, 0x4a5a4a, 0x8a6a4a]); }
       else if (type === 'scholar' || tpl === 'merchant' || tpl === 'elder') { c2 = col(rng, PAL.trousers); c3 = col(rng, [0x2a2a2a, 0x3a342c, 0x4a3e34, 0x2e3440]); }
-      const base = tpl.replace(/^rb/, '').toLowerCase(); const R2 = rng.next(); const gait = base === 'elder' ? 'walk_old' : tpl === 'child' ? (R2 < 0.6 ? 'walk_childish' : 'walk_happy') : type === 'woman' ? (base === 'woman2' && R2 < 0.45 ? 'walk_old' : 'walk_feminine')
+      const base = tpl.replace(/^rb/, '').toLowerCase(); const R2 = rng.next(); const gait = base === 'elder' ? (R2 < 0.7 ? 'walk_old' : 'walk_proud') : tpl === 'child' ? (R2 < 0.6 ? 'walk_childish' : 'walk_happy') : type === 'woman' ? (base === 'woman2' && R2 < 0.45 ? 'walk_old' : 'walk_feminine')
         : type === 'porter' ? (R2 < 0.6 ? 'walk_tired' : 'walk_masculinity') : type === 'laborer' ? (R2 < 0.55 ? 'walk_masculinity' : R2 < 0.8 ? 'walk_tired' : 'walk_normal') : type === 'hat' ? (R2 < 0.5 ? 'walk_tired' : 'walk_normal')
-        : base === 'merchant' ? (R2 < 0.6 ? 'walk_proud' : 'walk_normal') : type === 'scholar' ? (R2 < 0.5 ? 'walk_proud' : 'walk_normal')
+        : base === 'merchant' ? (R2 < 0.6 ? 'walk_proud' : 'walk_normal') : type === 'scholar' ? (R2 < 0.45 ? 'walk_proud' : 'walk_scholar')
         : R2 < 0.5 ? 'walk_normal' : R2 < 0.7 ? 'walk_happy' : R2 < 0.82 ? 'walk_active' : R2 < 0.92 ? 'walk_notconfident' : 'walk_sad';
       const bow = base === 'elder' || gait === 'walk_old' ? 'bow_old' : type === 'woman' ? 'bow_feminine' : base === 'merchant' ? 'bow_proud' : 'bow_normal';
       const guide = base === 'elder' || gait === 'walk_old' ? 'guide_old' : type === 'woman' ? 'guide_feminine' : 'guide_normal';
@@ -369,7 +374,7 @@ export class Crowd {
 
     // donkeys and a cart going up the north street at the crossroads (s≈0.07); barrel cart on the south street
     convoy(paths.cityN, 18, 1, 0.8, [{ type: 'donkeyP', pal: 'donkey' }, { type: 'donkeyP', pal: 'donkey', gap: 1.9 }, { type: 'man', gap: 1.5 }, { type: 'barrow', pal: 'cover', pal2: 'cover', gap: 2.3 }, { type: 'laborer', gap: 1.85, clip: 'push' }]);
-    convoy(paths.cityS, 22, -1, 0.7, [{ type: 'donkey', pal: 'donkey' }, { type: 'donkey', pal: 'donkey', gap: 1.7 }, { type: 'barrow', pal: 'cover', pal2: 'load', gap: 2.15 }, { type: 'man', gap: 1.85, clip: 'push' }]);
+    convoy(paths.cityS, 22, -1, 0.7, [{ type: 'donkey', pal: 'donkey' }, { type: 'donkey', pal: 'donkey', gap: 1.7 }, { type: 'barrow', pal: 'cover', pal2: 'load', gap: 2.15 }, { type: 'laborer', gap: 1.85, clip: 'push' }]);
     // ---- static people
     const look = (t) => this.person(rng, t);
     const onDeck = (u, lx) => [B.cx + lx * B.az + u * B.ax, B.cz - lx * B.ax + u * B.az];
@@ -440,7 +445,7 @@ export class Crowd {
   addNightFolk(rng) {
     const P = this.paths; const routes = [P.cityN, P.cityS, P.cityN2, P.cityS2].filter(Boolean);
     const look = (t) => this.person(rng, t);
-    routes.forEach((L, i) => { const a = this.walker(L, rng.range(0, L.length), rng.sign(), 0.4, 0.85, look('man'), { kind: 'watch', lantern: true }); if (a.tpl) a.tpl = 'man2'; a.c1 = lin(0x3a3a3e); a.c3 = lin(0x1e1c1a); });
+    routes.forEach((L, i) => { const a = this.walker(L, rng.range(0, L.length), rng.sign(), 0.4, 0.85, look('man'), { kind: 'watch', lantern: true }); if (a.tpl && this.P.templates.man2) a.tpl = 'man2'; a.c1 = lin(0x3a3a3e); a.c3 = lin(0x1e1c1a); });
     const main = P.main; for (let i = 0; i < 6; i++) { const L = routes[i % routes.length] || main; this.walker(L, rng.range(0, L.length), rng.sign(), rng.range(-1, 1), rng.range(0.9, 1.15), look(rng.pick(['man', 'scholar', 'man', 'woman'])), { kind: 'night', lantern: true }); }
   }
   // which kind of daily rhythm an agent follows
@@ -459,7 +464,7 @@ export class Crowd {
       else a.kind = x < 80 ? 'city' : 'country';
       // walk at the pace that suits the person's gait (an old man shuffles, a porter trudges)
       const M = this.P && this.P.motion;
-      if (M && a.mode === 'walk' && !a.group && !a.bounce && a.gait && M.stride[a.gait]) { const nat = this.P.templates[a.tpl].clips[a.gait].stride * a.scale / M.seconds[a.gait]; a.speed = Math.min(1.6, Math.max(0.45, nat * (0.88 + R.next() * 0.2))); }
+      if (M && a.mode === 'walk' && !a.group) { const C = this.P.templates[a.tpl].clips, own = a.type === 'porter' ? C.carry : C[a.gait]; if (own) a.speed = own.speed * a.scale * (0.9 + R.next() * 0.18); }
       if (M && a.mode === 'static' && a.tpl && a.clip === 'talk' && R.chance(0.3)) a.idleClip = a.kind === 'market' || a.kind === 'night' ? 'call_normal' : 'respond_normal';
       // some townsfolk walking about in the evening carry their own lanterns
       if (a.kind === 'city' && a.mode === 'walk' && R.chance(0.25)) a.lantern = 'evening';
@@ -495,6 +500,7 @@ export class Crowd {
     const R2 = this.radius * this.radius; const cx = cam.position.x, cz = cam.position.z;
     const meshes = this.meshes; const cnt = {}; for (const k in meshes) cnt[k] = 0;
     const m = this._m, q = this._q, p = this._p, sc = this._s, e = this._e; const tmp = {};
+    this.view.setFromProjectionMatrix(m.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
     const AS = this.A.species;
     let towLead = null;
     // spatial hash of last positions for local avoidance
@@ -553,9 +559,10 @@ export class Crowd {
         if (a.x != null) { const vx = x - a.x, vz = z - a.z; if (vx * vx + vz * vz > 1e-6) tgt = Math.atan2(vx, vz); }
         if (a.ryCur == null) a.ryCur = tgt; else { let d = tgt - a.ryCur; d -= Math.round(d / (Math.PI * 2)) * Math.PI * 2; a.ryCur += clamp(d, -dt * 3.2, dt * 3.2); }
         ry = a.ryCur;
-        const travel = a.x == null ? 0 : Math.hypot(x - a.x, z - a.z);
-        a.vel = dt > 0 && travel < 6 ? travel / dt : 0;
-        moving = !a.noAnim && a.vel > 0.05; a.x = x; a.z = z; a.ry = ry;
+        const travel = a.x == null ? 0 : Math.hypot(x - a.x, z - a.z), turn = a.ry == null ? 0 : Math.abs(ry - a.ry);
+        // turning on the spot is done with small steps too
+        a.vel = dt > 0 && travel < 6 ? Math.max(travel, turn * 0.17) / dt : 0;
+        moving = a.stepping = !a.noAnim && a.vel > (a.stepping ? 0.1 : 0.2); a.x = x; a.z = z; a.ry = ry;
       } else if (a.mode === 'static') { x = a.x; z = a.z; ry = a.ry; }
       else if (a.mode === 'ride') { const mt = a.mount; x = mt.x; z = mt.z; ry = mt.ry; }
       else if (a.mode === 'follow') { const r = a.ref; x = r.x + Math.sin(r.ry) * a.dz; z = r.z + Math.cos(r.ry) * a.dz; ry = r.ry; }
@@ -598,8 +605,10 @@ export class Crowd {
       else if (a.mode === 'ride') y = this.surface(x, z) + a.h - (a.tpl ? this.P.templates[a.tpl].hipH : 0.95);
       else if (a.yAbs != null) y = a.yAbs;
       else { y = this.surface(x, z); if (a.onDeck) y = this.ctx.surfaceY(x, z - 1.0); }
-      const d = Math.sqrt(d2);
-      const lod = isC ? 0 : isP ? (d < this.lod0 ? 0 : d < this.lod1 ? 1 : 2) : (d < 16 ? 0 : d < 38 ? 'm' : 1);
+      const d = Math.sqrt(d2), ball = this._ball; ball.center.set(x, y + 1, z); ball.radius = isP ? 1.4 : 3.2;
+      const seen = this.view.intersectsSphere(ball); if (!seen && d > 28) continue;
+      let lod = isC ? 0 : isP ? (d < this.lod0 ? 0 : d < this.lod1 ? 1 : d < this.lod2 || !a.tpl ? 2 : 3) : (d < 16 ? 0 : d < 38 ? 'm' : 1);
+      if (!seen && a.tpl) lod = 's';
       const key = `${isP && a.tpl ? a.tpl : a.type}|${lod}`; const mesh = meshes[key]; if (!mesh) continue;
       const i = cnt[key]++;
       let pitch = 0;
@@ -619,10 +628,14 @@ export class Crowd {
           const loco = moving || a.mode === 'tow';
           const name = a._talk ? 'talk' : loco ? (a.mode === 'tow' ? 'pull' : a.mode === 'follow' ? 'bearer' : a.clip === 'pull' || a.clip === 'bearer' || a.clip === 'push' ? a.clip : a.type === 'porter' ? 'carry' : 'walk') : a.mode === 'follow' ? 'idle' : a.clip || 'idle';
           const nm = night > 0.5 && a.mode === 'boat' && (name === 'pole' || name === 'scull' || name === 'wave') ? 'sit' : name;
-          if (nm === 'walk') a.fastWalk = (a.vel || 0) > (a.fastWalk ? 1.08 : 1.30);
-          const style = nm === 'walk' && !a.group && HC[a.gait] ? a.gait
-            : nm === 'walk' && a.fastWalk && HC.walkFast ? 'walkFast' : nm;
-          clip = HC[style] || HC.idle;
+          let style = nm;
+          if (loco) {
+            // own manner of walking unless hurried past it; stride length follows the pace
+            const v = (a.vel || 0) / (a.scale || 1), own = HC[a.gait];
+            a.pace = a.pace == null ? v : a.pace + (v - a.pace) * Math.min(1, dt * 5);
+            if (nm === 'walk') { a.hurry = own ? a.pace > own.speed * (a.hurry ? 1.15 : 1.35) : true; style = !a.hurry ? a.gait : a.pace > 1.32 && HC.walkFast ? 'walkFast' : 'walk'; }
+            clip = strideFor(HC, HC[style] ? style : 'walk', a.pace, a.clipName);
+          } else clip = HC[style] || HC.idle;
           if (a.lantern && a.lanternOn && glow > 0.05 && lan.length < 60 && d < 90) { const ox = -0.28, oz = 0.32; const c0 = Math.cos(ry), s0 = Math.sin(ry); lan.push({ x: x + ox * c0 + oz * s0, y: y + 0.82, z: z - ox * s0 + oz * c0 }); }
           if (a.mode === 'ride') { a.ph = a.mount.ph || 0; rate = 0; }
           else if (clip.stride) rate = (a.vel || 0) / (clip.stride * (a.scale || 1));
@@ -649,7 +662,7 @@ export class Crowd {
     }
     if (this.lanternMesh) { const lm = this.lanternMesh; lm.count = lan.length; for (let i = 0; i < lan.length; i++) { p.set(lan[i].x, lan[i].y, lan[i].z); q.identity(); sc.setScalar(1); m.compose(p, q, sc); lm.setMatrixAt(i, m); } lm.instanceMatrix.needsUpdate = true; }
     for (const key in meshes) {
-      const mesh = meshes[key]; mesh.count = cnt[key]; if (!cnt[key]) { mesh.visible = false; continue; } mesh.visible = true; mesh.instanceMatrix.needsUpdate = true;
+      const mesh = meshes[key]; mesh.userData.count = cnt[key]; mesh.count = mesh.userData.shadowOnly ? 0 : cnt[key]; if (!cnt[key]) { mesh.visible = false; continue; } mesh.visible = true; mesh.instanceMatrix.needsUpdate = true;
       const at = mesh.geometry.attributes; at.iCol1.needsUpdate = true; at.iCol2.needsUpdate = true;
       if (at.iFrom) at.iFrom.needsUpdate = true;
       if (mesh.userData.skinned) { at.iCol3.needsUpdate = true; at.iClip.needsUpdate = true; at.iMisc.needsUpdate = true; } else at.iAnim.needsUpdate = true;
@@ -678,10 +691,12 @@ export function makeAvatar(scene, uTime, people = null) {
   scene.add(m);
   const mat4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), s = new THREE.Vector3(1, 1, 1), v = new THREE.Vector3();
   return {
-    mesh: m, walkStride: (H.clips.walkFast || H.clips.walk).stride,
+    mesh: m,
+    // length of the stride that suits a speed; the player moves the phase on by distance over it
+    strideAt(speed) { const n = speed > 1.2 && H.clips.walkFast ? 'walkFast' : H.clips.walk_scholar ? 'walk_scholar' : 'walk'; this.gait = strideFor(H.clips, n, speed, this.gait); return this.gait.stride; },
     set(x, y, z, ry, amp, rate, phase, dt = 0.016) {
       e.set(0, ry, 0); q.setFromEuler(e); mat4.compose(v.set(x, y, z), q, s); m.setMatrixAt(0, mat4); m.instanceMatrix.needsUpdate = true;
-      const a = g.attributes.iClip.array; const c = (rate === 'walk' && H.clips.walkFast) ? H.clips.walkFast : H.clips[rate] || H.clips.idle;
+      const a = g.attributes.iClip.array; const c = (rate === 'walk' && this.gait) || H.clips[rate] || H.clips.idle;
       blendPose(g.attributes.iFrom, 0, transition, transition.clip, transition.phase, c, dt);
       g.attributes.iFrom.needsUpdate = true;
       transition.clip = c; transition.phase = phase;

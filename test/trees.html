@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><base href="/"><title>trees</title></head><body><script type="module">
+// Tree look-dev: every model in a row, or ?far=1 to compare the distant cards.  ?types=willow,bloom
+import * as THREE from '/js/three.js';
+import { stage } from '/test/stage.js';
+import { Trees } from '/js/trees.js';
+const st = await stage(), types = (st.P.get('types') || 'willow,leafy,bloom,bare,oldWillow,tall').split(',');
+const plan = { trees: types.map((type, i) => ({ x: (i - (types.length - 1) / 2) * 11, z: -6 - (i % 2) * 3, type, scale: 1, rot: i * 1.7, seed: +(st.P.get('v') || 0) })) };
+if (st.P.get('far')) for (let i = 0; i < 260; i++) plan.trees.push({ x: Math.sin(i * 91.3) * 110, z: -40 - Math.abs(Math.sin(i * 37.7)) * 120, type: types[i % types.length], scale: 0.9 + 0.3 * Math.sin(i), rot: i, seed: i });
+const trees = new Trees(plan, st.T, st.scene, { heightAt: () => 0, solids: [] }, 1); st.trees = trees; trees.finish(st.renderer);
+if (st.P.get('reach')) { trees.reach = +st.P.get('reach'); trees.cards.uniforms.uNear.value = trees.reach; }
+st.onFrame = () => trees.update(st.t, st.camera); console.log('tris', trees.models.map((m) => m.type + ' ' + m.tris).join(', ')); window.__frames = 1;
+</script></body></html>

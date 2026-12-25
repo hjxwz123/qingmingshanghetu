@@ -1,8 +1,8 @@
 <!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#888}canvas{display:block}</style></head><body>
 <script type="module">
 import * as THREE from '../js/three.js';
-import { peopleLibrary } from '../js/people.js'; globalThis.__peopleBase = '../assets/people/';
-const P = new URLSearchParams(location.search); const view = P.get('cam') || 'lineup'; const T = +(P.get('t') || 0.3);
+const P = new URLSearchParams(location.search); globalThis.__peopleBase = '../assets/people/'; if (P.get('only')) globalThis.__peopleOnly = P.get('only').split(',');
+const { peopleLibrary } = await import('../js/people.js'); const view = P.get('cam') || 'lineup'; const T = +(P.get('t') || 0.3);
 const r = new THREE.WebGLRenderer({ antialias: true }); r.setSize(innerWidth, innerHeight); r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap;
 r.toneMapping = THREE.ACESFilmicToneMapping; r.toneMappingExposure = 0.95; document.body.appendChild(r.domElement);
 const scene = new THREE.Scene(); scene.background = new THREE.Color(0.66, 0.7, 0.72);
@@ -28,5 +28,5 @@ const fx = +(P.get('fx') || 0);
 if (view === 'face') { const h = +(P.get('h') || 1.5); cam.position.set(fx, h + 0.02, +(P.get('d') || 0.6)); cam.lookAt(fx, h, 0); }
 else if (view === 'side') { cam.position.set(6, 1.1, 0); cam.lookAt(0, 0.85, 0); }
 else { cam.position.set(0, 1.0, names.length * 0.9 + 2.5); cam.lookAt(0, 0.85, 0); }
-let fr = 0; function loop() { r.render(scene, cam); window.__frames = ++fr; requestAnimationFrame(loop); } loop();
+let fr = 0; function loop() { r.render(scene, cam); window.__frames = ++fr; if (fr < 4) requestAnimationFrame(loop); } loop();
 </script></body></html>

@@ -29,15 +29,16 @@ export class GroundCover {
           transformed.z += sw * 0.05 * cos(ph * 1.3);
           vTint = aTint;`);
       sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vTint;')
-        .replace('#include <map_fragment>', '#include <map_fragment>\ndiffuseColor.rgb *= vTint;');
+        .replace('#include <map_fragment>', '#include <map_fragment>\ndiffuseColor.rgb *= vTint;')
+        .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal = normalize(vNormal); nonPerturbedNormal = normal;'); // both sides of a blade catch the sky
     };
     const m = new THREE.InstancedMesh(g, mat, this.maxN); m.count = 0; m.frustumCulled = false; m.receiveShadow = true; m.castShadow = false; m.layers.set(1);
     scene.add(m); this.mesh = m;
     // pebbles
-    const pg = new THREE.IcosahedronGeometry(0.035, 1); pg.scale(1.3, 0.6, 1);
-    const pm = new THREE.MeshStandardMaterial({ color: 0x9a8e78, roughness: 0.9 });
+    const pg = new THREE.IcosahedronGeometry(0.026, 1); { const p = pg.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i), k = 1 + 0.22 * Math.sin(x * 170 + 1) * Math.cos(z * 140 + y * 90); p.setXYZ(i, x * k * 1.35, y * k * 0.55, z * k); } pg.computeVertexNormals(); }
+    const pm = new THREE.MeshStandardMaterial({ color: 0x6e6353, roughness: 0.95 });
     this.peb = new THREE.InstancedMesh(pg, pm, Q >= 1 ? 1600 : 500); this.peb.count = 0; this.peb.frustumCulled = false; this.peb.receiveShadow = true; this.peb.layers.set(1); scene.add(this.peb);
-    this.last = new THREE.Vector3(1e9, 0, 1e9);
+    this.last = new THREE.Vector3(1e9, 0, 1e9); this.wallX = (plan.wall?.x ?? -257) + 8;
     this._m = new THREE.Matrix4(); this._q = new THREE.Quaternion(); this._e = new THREE.Euler(); this._p = new THREE.Vector3(); this._s = new THREE.Vector3();
     this.sp = terr.splatData; this.sw = terr.splatW; this.sh = terr.splatH;
   }
@@ -56,17 +57,17 @@ export class GroundCover {
       const [rd, gr, fl] = this.splat(x, z);
       const y = H(x, z); if (y < WATER_Y + 0.25) continue;
       const onRoad = rd > 0.45 || roadF.sample(x, z) < 0.3;
-      const pg = onRoad || fl > 0.4 ? 0 : smoothstep(0.25, 0.7, gr) * 0.9 + 0.03;
+      const pg = onRoad || fl > 0.4 ? 0 : Math.min(0.92, smoothstep(0.25, 0.7, gr) * 0.9 + (x > this.wallX ? 0.34 * smoothstep(0.3, 0.8, 0.5 + 0.3 * Math.sin(x * 0.31 + 1.7 * Math.sin(z * 0.17)) + 0.3 * Math.sin(z * 0.43 + 1.3 * Math.sin(x * 0.23))) + 0.04 : 0.03)); // spring growth comes in drifts
       if (n < this.maxN && h3 < pg) {
         if (G && G.blocked(x, z, y, 0.05, 0.4)) continue;
         const d = Math.sqrt(d2); const fade = smoothstep(R, R * 0.72, d);
         const sc = (0.45 + this.hash(i * 3, j * 7) * 0.7) * fade;
         if (sc < 0.05) continue;
         e.set(0, this.hash(i, j * 3) * Math.PI, 0); q.setFromEuler(e); p.set(x, y - 0.02, z); s.set(sc, sc * (0.8 + h2 * 0.6), sc); m.compose(p, q, s); this.mesh.setMatrixAt(n, m);
-        const dry = this.hash(i + 5, j + 5); const k = 0.85 + h1 * 0.3; tint[n * 3] = k * (dry < 0.2 ? 1.25 : 1); tint[n * 3 + 1] = k * (dry < 0.2 ? 1.1 : 1); tint[n * 3 + 2] = k * (dry < 0.2 ? 0.95 : 1);
+        const dry = this.hash(i + 5, j + 5); const k = 0.95 + h1 * 0.35; tint[n * 3] = k * (dry < 0.25 ? 1.55 : 1.12); tint[n * 3 + 1] = k * (dry < 0.25 ? 1.2 : 1.05); tint[n * 3 + 2] = k * 0.85;
         n++;
       } else if (np < pmax && h3 > 0.975 && d2 < (R * 0.45) ** 2 && gr < 0.35 && fl < 0.3) {
-        e.set(h1 * 3, h2 * 6, h3 * 2); q.setFromEuler(e); const sc = 0.5 + h2 * 1.1; p.set(x, y + 0.01, z); s.set(sc, sc, sc); m.compose(p, q, s); this.peb.setMatrixAt(np++, m);
+        e.set(h1 * 0.4, h2 * 6, h1 * 0.3); q.setFromEuler(e); const sc = 0.35 + h2 * h2 * 1.1; p.set(x, y + 0.002, z); s.set(sc, sc, sc); m.compose(p, q, s); this.peb.setMatrixAt(np++, m);
       }
     }
     this.mesh.count = n; this.mesh.instanceMatrix.needsUpdate = true; this.tint.needsUpdate = true;

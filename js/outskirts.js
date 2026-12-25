@@ -19,7 +19,7 @@ function segDist(px, pz, segs) {
 }
 const inRect = (x, z, m = 0) => x > WORLD.x0 + m && x < WORLD.x1 - m && z > WORLD.z0 + m && z < WORLD.z1 - m;
 
-export function buildOutskirts({ plan, terr, T, mats, water, Q, scene }) {
+export function buildOutskirts({ plan, terr, T, mats, water, Q, scene, trees }) {
   const group = new THREE.Group(); group.name = 'outskirts';
   const noise = makeNoise2D(91); const R = mulberry32(5150);
   // ---------------------------------------------------------------- rivers running on beyond the map
@@ -114,24 +114,26 @@ float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   const mk = (x, y, z, ry, sx, sy, sz) => { E3.set(0, ry, 0); Q4.setFromEuler(E3); return M4.compose(V3.set(x, y, z), Q4, S3.set(sx, sy, sz)).clone(); };
   // geometry kits
   const vc = (g, col) => { const n = g.attributes.position.count; const c = new Float32Array(n * 3); for (let i = 0; i < n; i++) c.set(col, i * 3); g.setAttribute('color', new THREE.BufferAttribute(c, 3)); return g; };
-  const noisy = (g, amt, seed) => { const p = g.attributes.position; const r = mulberry32(seed); const map = new Map(); for (let i = 0; i < p.count; i++) { const key = `${p.getX(i).toFixed(3)},${p.getY(i).toFixed(3)},${p.getZ(i).toFixed(3)}`; if (!map.has(key)) map.set(key, 1 + (r() - 0.5) * amt); const k = map.get(key); p.setXYZ(i, p.getX(i) * k, p.getY(i) * k, p.getZ(i) * k); } g.computeVertexNormals(); return g; };
   const merge = (list) => { const geos = list.map((g) => g.index ? g.toNonIndexed() : g); let n = 0; for (const g of geos) n += g.attributes.position.count; const P = new Float32Array(n * 3), N = new Float32Array(n * 3), C = new Float32Array(n * 3); let o = 0; for (const g of geos) { P.set(g.attributes.position.array, o * 3); N.set(g.attributes.normal.array, o * 3); C.set(g.attributes.color.array, o * 3); o += g.attributes.position.count; } const r = new THREE.BufferGeometry(); r.setAttribute('position', new THREE.BufferAttribute(P, 3)); r.setAttribute('normal', new THREE.BufferAttribute(N, 3)); r.setAttribute('color', new THREE.BufferAttribute(C, 3)); return r; };
-  const trunk = (h, r) => vc(new THREE.CylinderGeometry(r * 0.7, r, h, 5, 1).translate(0, h / 2, 0), [0.32, 0.27, 0.22]);
-  const blob = (x, y, z, rx, ry, rz, seed, col) => vc(noisy(new THREE.IcosahedronGeometry(1, 1), 0.35, seed).scale(rx, ry, rz).translate(x, y, z), col);
-  const GEO = {
-    tree: merge([trunk(3.2, 0.18), blob(0, 4.4, 0, 2.0, 1.6, 2.0, 1, [0.2, 0.27, 0.12]), blob(1.1, 5.3, 0.5, 1.5, 1.3, 1.5, 2, [0.24, 0.31, 0.14]), blob(-1.0, 5.0, -0.7, 1.6, 1.4, 1.6, 3, [0.18, 0.25, 0.11]), blob(0.2, 6.1, -0.3, 1.2, 1.0, 1.2, 8, [0.26, 0.33, 0.15]), blob(-0.4, 4.0, 1.0, 1.3, 1.0, 1.3, 9, [0.19, 0.26, 0.12])]),
-    willow: merge([trunk(2.6, 0.22), blob(0, 4.4, 0, 2.4, 2.2, 2.4, 4, [0.36, 0.45, 0.16]), blob(0.8, 3.3, 0.4, 1.9, 2.1, 1.9, 5, [0.4, 0.5, 0.18]), blob(-0.9, 3.5, -0.3, 1.8, 2.0, 1.8, 10, [0.34, 0.43, 0.15])]),
-    bare: merge([trunk(4.2, 0.16), blob(0, 5.6, 0, 1.8, 1.8, 1.8, 6, [0.3, 0.27, 0.23]), blob(0.5, 6.5, 0.2, 1.2, 1.1, 1.2, 7, [0.32, 0.29, 0.25])]),
-  };
+  const GEO = {};
+  // a distant house: plastered walls with dark bays, and a sweeping two-slope roof with a ridge
   const house = (thatch) => {
-    const w = 1, d = 1; const walls = vc(new THREE.BoxGeometry(w, 0.62, d).translate(0, 0.31, 0), thatch ? [0.78, 0.68, 0.52] : [0.86, 0.84, 0.8]);
-    const roof = new THREE.BufferGeometry(); const hw = w / 2 + 0.08, hd = d / 2 + 0.1, y0 = 0.6, y1 = 0.98;
-    const v = [-hw, y0, -hd, hw, y0, -hd, hw, y1, 0, -hw, y0, -hd, hw, y1, 0, -hw, y1, 0, -hw, y0, hd, -hw, y1, 0, hw, y1, 0, -hw, y0, hd, hw, y1, 0, hw, y0, hd, -hw, y0, -hd, -hw, y1, 0, -hw, y0, hd, hw, y0, -hd, hw, y0, hd, hw, y1, 0];
-    roof.setAttribute('position', new THREE.Float32BufferAttribute(v, 3)); roof.computeVertexNormals(); vc(roof, thatch ? [0.62, 0.52, 0.36] : [0.34, 0.33, 0.32]);
-    return merge([walls, roof]);
+    const P = [], C = [], tri = (a, b, c, out, col) => { const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2]; const d = (uy * vz - uz * vy) * out[0] + (uz * vx - ux * vz) * out[1] + (ux * vy - uy * vx) * out[2]; P.push(...a, ...(d > 0 ? b : c), ...(d > 0 ? c : b)); for (let i = 0; i < 3; i++) C.push(...col); };
+    const quad = (a, b, c, d, out, col) => { tri(a, b, c, out, col); tri(a, c, d, out, col); };
+    const wall = thatch ? [0.27, 0.2, 0.125] : [0.36, 0.32, 0.26], dark = [0.035, 0.025, 0.018], tile = thatch ? [0.17, 0.135, 0.08] : [0.058, 0.061, 0.066], prof = [[0, 1], [0.27, 0.8], [0.63, 0.63]], hw = 0.56, e = 0.05;
+    for (const s of [-1, 1]) {
+      quad([-0.5, 0, 0.5 * s], [0.5, 0, 0.5 * s], [0.5, 0.68, 0.5 * s], [-0.5, 0.68, 0.5 * s], [0, 0, s], wall); quad([0.5 * s, 0, -0.5], [0.5 * s, 0, 0.5], [0.5 * s, 0.68, 0.5], [0.5 * s, 0.68, -0.5], [s, 0, 0], wall); tri([0.5 * s, 0.68, -0.5], [0.5 * s, 0.68, 0.5], [0.5 * s, 0.98, 0], [s, 0, 0], wall);
+      for (let k = -1; k <= 1; k++) quad([k * 0.31 - 0.12, 0.1, 0.506 * s], [k * 0.31 + 0.12, 0.1, 0.506 * s], [k * 0.31 + 0.12, 0.54, 0.506 * s], [k * 0.31 - 0.12, 0.54, 0.506 * s], [0, 0, s], dark);
+      for (let k = 0; k < 2; k++) { const [z0, y0] = prof[k], [z1, y1] = prof[k + 1]; quad([-hw, y0, z0 * s], [hw, y0, z0 * s], [hw, y1, z1 * s], [-hw, y1, z1 * s], [0, 1, 0.3 * s], tile); }
+      quad([-hw, 0.63, 0.63 * s], [hw, 0.63, 0.63 * s], [hw, 0.63 - e, 0.63 * s], [-hw, 0.63 - e, 0.63 * s], [0, 0, s], [0.03, 0.027, 0.024]);
+      quad([-hw, 1.045, 0.035 * s], [hw, 1.045, 0.035 * s], [hw, 0.96, 0.05 * s], [-hw, 0.96, 0.05 * s], [0, 0, s], mulTile(tile)); quad([hw * s, 1.045, -0.035], [hw * s, 1.045, 0.035], [hw * s, 0.96, 0.05], [hw * s, 0.96, -0.05], [s, 0, 0], mulTile(tile));
+    }
+    quad([-hw, 1.045, -0.035], [hw, 1.045, -0.035], [hw, 1.045, 0.035], [-hw, 1.045, 0.035], [0, 1, 0], mulTile(tile));
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(C, 3)); g.computeVertexNormals(); return g;
   };
+  const mulTile = (c) => c.map((v) => v * 0.75);
   GEO.hut = house(true); GEO.home = house(false);
-  GEO.wallSeg = vc(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), [0.76, 0.7, 0.6]);
+  GEO.wallSeg = vc(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), [0.36, 0.3, 0.22]);
   // ---------------------------------------------------------------- placement
   const N = Q >= 1 ? 1 : 0.5; let nTrees = 0; const maxTrees = Math.round(7000 * N);
   const okLand = (x, z, m = 6) => !inRect(x, z, -m) && rivDist(x, z) > 4 && x > EXT.x0 + 30 && x < EXT.x1 - 30 && z > EXT.z0 + 30 && z < EXT.z1 - 30;
@@ -139,7 +141,8 @@ float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     if (nTrees >= maxTrees || !okLand(x, z, 2)) return; nTrees++;
     const y = heightAt(x, z) - 0.15; const sc = s * (0.75 + R() * 0.6);
     const tint = kind === 'willow' ? [0.95 + R() * 0.1, 1, 0.85 + R() * 0.15] : [0.8 + R() * 0.3, 0.85 + R() * 0.25, 0.75 + R() * 0.25];
-    put(kind, x, z, mk(x, y, z, R() * 6.28, sc, sc * (0.85 + R() * 0.3), sc), tint);
+    const type = kind === 'willow' ? (R() < 0.8 ? 'willow' : 'oldWillow') : kind === 'bare' ? (R() < 0.6 ? 'bare' : 'tall') : R() < 0.62 ? 'leafy' : R() < 0.55 ? 'bloom' : 'willow', models = trees.byType[type];
+    trees.add(x, y, z, R() * 6.28, sc * 1.05, models[Math.floor(R() * models.length)], tint);
   };
   // willows along every river bank
   for (const r of rivers) for (let i = 0; i + 1 < r.pts.length; i++) {
@@ -182,7 +185,7 @@ float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   }
   // ---------------------------------------------------------------- build instanced chunks
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, envMapIntensity: 0.35 });
-  const shadowKinds = new Set(['hut', 'home', 'wallSeg', 'tree', 'willow', 'bare']);
+  const shadowKinds = new Set(['hut', 'home', 'wallSeg']);
   let tris = 0;
   for (const c of chunks.values()) {
     const g = GEO[c.kind]; const im = new THREE.InstancedMesh(g, mat, c.list.length);
@@ -210,6 +213,16 @@ float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   // walls and the pagoda block too
   { const W = plan.wall; block(W.x, (EXT.z0 + 200 + W.z0) / 2, W.w / 2, Math.abs(W.z0 - EXT.z0 - 200) / 2, 0, W.h, 0); block(W.x, (W.z1 + EXT.z1 - 200) / 2, W.w / 2, Math.abs(EXT.z1 - 200 - W.z1) / 2, 0, W.h, 0); block(-980, -760, 7.5, 7.5, 0, 60, 0); }
   const blocked = (x, z, feetY) => { if (inRect(x, z)) return false; const L = blocks.get(BK(x, z)); if (!L) return false; for (const b of L) { const dx = x - b.x, dz = z - b.z; const lx = dx * b.c - dz * b.s, lz = dx * b.s + dz * b.c; if (Math.abs(lx) < b.hw + 0.3 && Math.abs(lz) < b.hd + 0.3 && feetY < b.top - 0.3) return true; } return false; };
+  // faint ranges of hills on the horizon, as in the background of a landscape scroll; they keep their distance from the viewer
+  const hills = new THREE.Group(); hills.matrixAutoUpdate = true;
+  [[2700, 95, 0.0016, 3], [3400, 210, 0.0011, 11], [4100, 330, 0.0008, 29]].forEach(([rad, top, f, seed], l) => {
+    const n = 420, pos = [], nor = [], col = [], idx = [], c = [[0.1, 0.13, 0.08], [0.09, 0.13, 0.11], [0.09, 0.13, 0.14]][l];
+    const h = (a) => { let v = 0, amp = 1; const p = a * rad * f; for (let o = 0; o < 6; o++) { const k = Math.round(p / a * 1.0 * 2 ** o) || 1; v += amp * Math.abs(Math.sin(a * k * 0.5 + seed * (o + 1) * 1.7)); amp *= 0.52; } return top * (0.12 + 0.88 * Math.pow(v / 2.05, 2.1) * (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(a * 2 + seed)))); };
+    for (let i = 0; i <= n; i++) { const a = i / n * Math.PI * 2 + 1e-4, x = Math.cos(a), z = Math.sin(a), y = h(a), s = Math.sin(i * 2.4) * 0.35; for (const [r, yy, k] of [[rad, -60, 0.8], [rad + 60, y * 0.55, 0.9], [rad + 160, y, 1]]) { pos.push(x * r, yy, z * r); nor.push(-x * 0.6 - z * s, 0.75, -z * 0.6 + x * s); col.push(c[0] * k, c[1] * k, c[2] * k); } if (i) for (let j = 0; j < 2; j++) { const q = (i - 1) * 3 + j; idx.push(q, q + 1, q + 3, q + 1, q + 4, q + 3); } }
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setIndex(idx);
+    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, envMapIntensity: 0.5, side: THREE.DoubleSide })); m.frustumCulled = false; hills.add(m);
+  });
+  group.add(hills);
   scene.add(group);
-  return { group, heightAt, blocked, tris: Math.round(tris), trees: nTrees, villages: villages.length };
+  return { group, hills, heightAt, blocked, tris: Math.round(tris), trees: nTrees, villages: villages.length };
 }

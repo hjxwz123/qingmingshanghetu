@@ -1,12 +1,14 @@
 import * as THREE from './three.js';
+import { ATMO, updateAtmosphere } from './atmosphere.js';
 import { nextFrame, clamp, lerp, smoothstep } from './util.js';
-import { generateTextures, buildSignAtlas } from './textures.js';
+import { generateTextures, buildSignAtlas, SCROLLS } from './textures.js';
 import { buildPlan, paintToWorld, worldToPaint, regionAt, WATER_Y, PAINT } from './layout.js';
 import { buildTerrain, Water } from './terrain.js';
-import { Kit, LIGHTS, makeMaterials, buildHouse, buildStall, buildProp, buildFence, buildWallSeg, buildGate, buildRevetments } from './arch.js';
+import { Kit, LIGHTS, WIND, makeMaterials, buildHouse, buildStall, buildProp, buildFence, buildWallSeg, buildGate, buildRevetments } from './arch.js';
 import { buildRainbowBridge, buildFlatBridge } from './bridge.js';
 import { buildWharves, buildBankPlants } from './wharves.js';
-import { ContactShading } from './contact.js';
+import { Post } from './post.js';
+import { Motes } from './motes.js';
 import { RiverAir } from './riverair.js';
 import { Boats } from './boats.js';
 import { Trees } from './trees.js';
@@ -14,9 +16,10 @@ import { Crowd, makeAvatar } from './figures.js';
 import { peopleLibrary } from './people.js';
 import { loadRBAnimals } from './animals.js';
 import { GroundCover } from './grass.js';
-import { loadPBR, set as pbrSet, ground as pbrGround, PBR_IDS } from './pbr.js';
+import { loadPBR, set as pbrSet, ground as pbrGround, PBR_IDS, limit as texLimit } from './pbr.js';
 import { Player, Solids } from './player.js';
-import { makeSky } from './sky.js';
+import { makeSky, CloudPanorama, SkyTable } from './sky.js';
+import { SunShadow } from './sunshadow.js';
 import { DayNight, DayNightRig, LightPool, clockText } from './daynight.js';
 import { Interact } from './interact.js';
 import { buildOutskirts } from './outskirts.js';
@@ -28,6 +31,14 @@ const mobile = matchMedia('(pointer: coarse)').matches || /Mobi|Android/i.test(n
 let Q = params.get('q') === 'low' ? 0 : params.get('q') === 'high' ? 1 : mobile ? 0 : 1;
 try { const s = localStorage.getItem('qm-quality'); if (s != null && !params.get('q')) Q = +s; } catch (e) {}
 
+// look-dev: ?slice=x,z,r builds only what stands within r metres of a point, &cast=man,woman,… loads a few people, &tex=512 shrinks textures
+const slice = (params.get('slice') || '').split(',').map(Number); if (params.get('cast')) globalThis.__peopleOnly = params.get('cast').split(',');
+function cutPlan(plan) {
+  const [x, z, r] = slice, near = (a, b) => Math.hypot(a - x, b - z) < r;
+  for (const k of ['buildings', 'stalls', 'props', 'trees', 'fields']) plan[k] = plan[k].filter((o) => near(o.x, o.z));
+  plan.boats = plan.boats.filter((o) => near(o.x, o.z) || !plan.boats.some((b) => near(b.x, b.z)));
+}
+
 const $ = (s) => document.querySelector(s);
 const ui = {
   scroll: $('#sv'), world: $('#world'), canvas: $('#gl'), mist: $('#mist'), mistText: $('#mist .t'), load: $('#load'), loadBar: $('#load i'), loadText: $('#load span'),
@@ -37,7 +48,7 @@ const ui = {
 };
 
 // ---------------------------------------------------------------- state
-const S = { mode: 'scroll', ready: false, building: false, progress: 0, t: 0, pending: null, fly: null, regionName: '' };
+const S = { mode: 'scroll', ready: false, building: false, progress: 0, t: 0, pending: null, fly: null, regionName: '', scale: 1, qT: 0, qN: 0, qWarm: 0, qUp: 0, qLow: 0 };
 const sunDir = new THREE.Vector3(0.768, 0.53, 0.359).normalize();
 const DN = new DayNight(params.get('time') != null ? +params.get('time') : 9); if (params.get('tspeed') != null) DN.speed = +params.get('tspeed');
 let renderer, scene, camera, world = {};
@@ -56,27 +67,26 @@ async function build() {
   S.building = true;
   const t0 = performance.now();
   renderer = new THREE.WebGLRenderer({ canvas: ui.canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, Q >= 1 ? 1.5 : 1));
+  renderer.setPixelRatio(pixelRatio());
   renderer.setSize(innerWidth, innerHeight, false);
   renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.95;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  world.contact = new ContactShading(renderer);
+  world.contact = new Post(renderer);
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 1500); camera.layers.enable(1);
-  scene.fog = new THREE.FogExp2(new THREE.Color(0.67, 0.7, 0.7), Q >= 1 ? 0.0040 : 0.0052);
-  const sky = makeSky(sunDir); scene.add(sky.mesh); world.sky = sky;
+  camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.14, 4800); camera.layers.enable(1);
+  scene.fog = new THREE.FogExp2(new THREE.Color(0.6, 0.68, 0.74), 0.0002);
+  const air = { table: new SkyTable(), panorama: new CloudPanorama(Q) };
+  const sky = makeSky(sunDir, air); scene.add(sky.mesh); world.sky = sky;
   // lights
-  const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.93, 0.82), 2.7);
-  sun.castShadow = true; sun.shadow.mapSize.set(Q >= 1 ? 2048 : 1024, Q >= 1 ? 2048 : 1024);
-  const sc = sun.shadow.camera; const half = Q >= 1 ? 70 : 45; sc.left = -half; sc.right = half; sc.top = half; sc.bottom = -half; sc.near = 1; sc.far = 400;
-  sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.05; scene.add(sun); scene.add(sun.target); world.sun = sun; world.shadowHalf = half;
+  const shadows = new SunShadow(scene, Q), sun = shadows.wide; world.sun = sun; world.shadows = shadows;
   const hemi = new THREE.HemisphereLight(new THREE.Color(0.62, 0.68, 0.78), new THREE.Color(0.42, 0.37, 0.3), 0.55); scene.add(hemi); world.hemi = hemi;
   await nextFrame(); setProgress(0.03, '绘制材质');
 
   // fonts for signboards
   const fontStack = '"Ma Shan Zheng", "KaiTi", "STKaiti", "Kaiti SC", "Noto Serif SC", serif';
   const fontP = (document.fonts && document.fonts.load) ? Promise.race([document.fonts.load('80px "Ma Shan Zheng"', '孙羊店正十千脚赵太丞家解刘上色沉檀拣香久住王员外新酒'), new Promise((r) => setTimeout(r, 3500))]) : Promise.resolve();
+  texLimit.size = +params.get('tex') || (Q >= 1 ? 4096 : 512);
   const T = generateTextures(Q); await nextFrame();
   setProgress(0.06, '载入材质');
   try {
@@ -87,16 +97,16 @@ async function build() {
     T.barkW = pbrSet(PB, 'bark_willow'); T.barkB = pbrSet(PB, 'chinese_hackberry_bark'); T.photo = true;
   } catch (e) { console.warn('photo textures unavailable, using procedural ones', e); }
   setProgress(0.1, '规划街巷');
-  const plan = buildPlan(); world.plan = plan; await nextFrame(); setProgress(0.15, '平整土地');
+  const plan = buildPlan(); if (slice.length === 3) cutPlan(plan); world.plan = plan; await nextFrame(); setProgress(0.15, '平整土地');
   const terr = buildTerrain(plan, T, Q); scene.add(terr.group); world.terrain = terr; await nextFrame(); setProgress(0.24, '引汴河水');
   const water = new Water(renderer, scene, plan, sun, { reflect: Q >= 1, scale: Q >= 1 ? 0.5 : 0.35 }); world.water = water;
   await fontP; await nextFrame();
   // sign atlas
   const signs = []; const signText = {};
   for (const b of plan.buildings) for (const s of b.signs || []) { signs.push({ id: s.id, text: s.text, dir: s.dir, style: s.style }); signText[s.id] = s.text; }
-  signs.push({ id: 'xinjiu', text: '新酒', dir: 'v', style: 'flag' });
+  signs.push({ id: 'xinjiu', text: '新酒', dir: 'v', style: 'flag' }, { id: 'flag0', text: '新酒', dir: 'v', style: 'flag' }, { id: 'flag1', text: '小酒', dir: 'v', style: 'flag', dye: '#7c3328' }, { id: 'flag2', text: '酒', dir: 'v', style: 'flag' }, ...SCROLLS);
   const atlas = buildSignAtlas(signs, fontStack);
-  const mats = makeMaterials(T, atlas.tex, DN.uGlow); world.mats = mats;
+  const mats = makeMaterials(T, atlas.tex, DN.uGlow, terr.ground); world.mats = mats;
   setProgress(0.27, '营造屋宇');
   const solids = [];
   const ctx = { heightAt: terr.heightAt, solids, atlas, signText };
@@ -136,13 +146,15 @@ async function build() {
   setProgress(0.76, '植柳'); await nextFrame();
   const trees = new Trees(plan, T, scene, ctx, Q); world.trees = trees; trees.setSun(sunDir, sun.color);
   setProgress(0.82, '远郊田野'); await nextFrame();
-  try { world.outskirts = buildOutskirts({ plan, terr, T, mats, water, Q, scene }); } catch (e) { console.warn('outskirts failed', e); }
+  if (slice.length !== 3 || params.has('far')) try { world.outskirts = buildOutskirts({ plan, terr, T, mats, water, Q, scene, trees }); } catch (e) { console.warn('outskirts failed', e); }
+  trees.finish(renderer);
   setProgress(0.86, '行人往来'); await nextFrame();
   world.solids = new Solids(solids); ctx.solidGrid = world.solids;
   let people = null; try { people = await peopleLibrary(Q, { value: 0 }); } catch (e) { console.warn('people fallback', e); }
   await loadRBAnimals();
   const crowd = new Crowd(plan, ctx, scene, boats, Q, people); world.crowd = crowd;
   world.cover = new GroundCover(scene, terr, plan, world.solids, Q, trees.uTime);
+  world.motes = new Motes(scene, Q);
   const avatar = makeAvatar(scene, crowd.uTime, people); avatar.mesh.layers.set(1);
   const player = new Player(camera, ui.canvas, world.solids, world.outskirts ? world.outskirts.heightAt : terr.heightAt, avatar); world.player = player;
   if (world.outskirts) player.extraBlocked = world.outskirts.blocked;
@@ -151,7 +163,7 @@ async function build() {
   player.onJoy = (j) => { if (!j) { ui.joy.hidden = true; return; } ui.joy.hidden = false; ui.joy.style.transform = `translate(${j.x0 - 50}px, ${j.y0 - 50}px)`; const dx = clamp(j.x - j.x0, -40, 40), dy = clamp(j.y - j.y0, -40, 40); ui.joyK.style.transform = `translate(${dx}px, ${dy}px)`; };
   if (params.get('view') === 'tp') player.toggleView();
   player.onFly = (on) => { ui.btnFly.classList.toggle('on', on); ui.btnFly.textContent = on ? '飞行中' : '飞行'; };
-  world.dn = new DayNightRig({ renderer, scene, sun, hemi, sky, water, trees, makeEnvSky: () => makeSky(sunDir), Q }); world.dn.apply(DN.update(0));
+  world.dn = new DayNightRig({ renderer, scene, sun, hemi, sky, water, trees, makeEnvSky: () => makeSky(sunDir, air), Q }); world.dn.apply(DN.update(0));
   world.air = new RiverAir(scene, plan, kit.steamSources, LIGHTS, sky.uniforms.cloudField.value);
   world.lights = new LightPool(scene, Q >= 1 ? 6 : 3, LIGHTS, boats);
   world.interact = new Interact({ world, DN, signText, isActive: () => S.mode === 'world' && !S.fly });
@@ -273,12 +285,22 @@ addEventListener('keydown', (e) => {
   if (S.mode === 'world' && (e.code === 'KeyM' || e.code === 'Tab')) { e.preventDefault(); exitToScroll(); }
   if (S.mode === 'world' && e.code === 'KeyH') ui.hint.classList.toggle('show');
 });
+// Resolution follows the machine: render scale steps down when frames are slow and back up when there is room.
+const pixelRatio = () => Math.max(0.5, Math.min(devicePixelRatio, Q >= 1 ? 1.5 : 1) * S.scale);
+function pace(dt) {
+  if (S.fly || params.has('q') || document.hidden) return; S.qT += dt; S.qN++; if (S.qT < 1.6) return;
+  const ms = S.qT / S.qN * 1000; S.qT = S.qN = 0; if (S.qWarm++ < 1) return; // the first moments still compile shaders
+  const old = S.scale, now = ms > 24 ? Math.max(0.55, old * Math.max(0.75, Math.sqrt(18 / ms))) : ms < 13.5 && S.qUp < 3 ? Math.min(1, old * 1.12) : old;
+  if (now > old) S.qUp++; // a few tries only, so it settles instead of hunting
+  if (Math.abs(now - old) > 0.03) { S.scale = now; renderer.setPixelRatio(pixelRatio()); onResize(); }
+  else if (ms > 45 && old < 0.6 && Q >= 1) { if (++S.qLow >= 2) { Q = 0; S.scale = 0.8; applyQuality(); ui.btnQ.textContent = '画质 · 省'; } }
+}
 function applyQuality() {
   if (!renderer) return;
-  renderer.setPixelRatio(Math.min(devicePixelRatio, Q >= 1 ? 1.5 : 1));
+  renderer.setPixelRatio(pixelRatio());
   world.water.enabled = Q >= 1; world.water.scale = Q >= 1 ? 0.5 : 0.35;
-  const sz = Q >= 1 ? 2048 : 1024; const sh = world.sun.shadow; if (sh.mapSize.x !== sz) { sh.mapSize.set(sz, sz); if (sh.map) { sh.map.dispose(); sh.map = null; } }
-  scene.fog.density = Q >= 1 ? 0.004 : 0.0052; world.crowd.radius = Q >= 1 ? 190 : 120; world.crowd.lod0 = Q >= 1 ? 18 : 10; world.crowd.lod1 = Q >= 1 ? 60 : 38; world.trees.hiDist = Q >= 1 ? 170 : 110; world.trees.maxDist = Q >= 1 ? 700 : 420;
+  world.shadows.setQuality(Q);
+  world.crowd.radius = Q >= 1 ? 190 : 120; world.crowd.lod0 = Q >= 1 ? 18 : 10; world.crowd.lod1 = Q >= 1 ? 60 : 38;
   onResize();
 }
 function onResize() {
@@ -292,11 +314,13 @@ addEventListener('resize', onResize);
 const ambience = new Ambience();
 function loop(now) {
   if (S.mode === 'scroll') { S.loopOn = false; return; }
+  if (params.has('paused')) { window.__frames = 1; return; } // look-dev: frames are drawn by __qm.shot()
   requestAnimationFrame(loop);
   const dt = Math.min(0.05, (now - S.last) / 1000 || 0.016); S.last = now; S.t += dt;
   frame(dt);
 }
 const _v = new THREE.Vector3(), _pl = new THREE.Vector3(), _fw = new THREE.Vector3();
+const _night0 = new THREE.Color(0.9, 0.97, 1.12), _night1 = new THREE.Color(1.06, 0.98, 0.9);
 function frame(dt) {
   const P = world.player, t = S.t;
   if (S.fly) {
@@ -309,27 +333,22 @@ function frame(dt) {
     camera.quaternion.slerp(f.endQ,smoothstep(0.16,0.90,k));
     if (progress===1) finishArrival();
   } else P.update(dt);
-  if (world.camOverride) { const c = world.camOverride; camera.position.set(c.p[0], c.p[1], c.p[2]); camera.lookAt(c.t[0], c.t[1], c.t[2]); if (c.fov && camera.fov !== c.fov) { camera.fov = c.fov; camera.far = 3000; camera.updateProjectionMatrix(); } if (c.nofog) scene.fog.density = 0; }
+  if (world.camOverride) { const c = world.camOverride; camera.position.set(c.p[0], c.p[1], c.p[2]); camera.lookAt(c.t[0], c.t[1], c.t[2]); if (c.fov && camera.fov !== c.fov) { camera.fov = c.fov; camera.updateProjectionMatrix(); } if (c.nofog) scene.fog.density = 0; }
   camera.updateMatrixWorld();
   const detailRange = Q >= 1 ? 48 : 22;
   for (const { batch, bounds } of world.detailClusters) {
     batch.visible = bounds.distanceToPoint(camera.position) < detailRange;
   }
-  // shadow camera follows (snapped to texels)
   const sun = world.sun; const gy = world.outskirts ? world.outskirts.heightAt(camera.position.x, camera.position.z) : P.pos.y;
-  const alt = Math.max(0, camera.position.y - gy); const half = Math.min(650, world.shadowHalf + alt * 1.7);
-  if (Math.abs(half - (S.shHalf || 0)) > half * 0.08) { S.shHalf = half; const scam = sun.shadow.camera; scam.left = scam.bottom = -half; scam.right = scam.top = half; scam.far = 400 + alt * 3; scam.updateProjectionMatrix(); sun.shadow.normalBias = 0.05 * half / world.shadowHalf; }
-  camera.getWorldDirection(_fw); const ahead = Math.min(half * 0.6, alt * 1.2);
-  if (!world.camOverride || !world.camOverride.nofog) scene.fog.density = (Q >= 1 ? 0.004 : 0.0052) / (1 + alt / 110); // thinner haze looking down from the air
-  const tgt = _v.set(camera.position.x + _fw.x * ahead, gy, camera.position.z + _fw.z * ahead);
-  if (S.fly) tgt.set(P.pos.x, P.pos.y, P.pos.z);
-  const texel = (2 * half) / sun.shadow.mapSize.x; tgt.x = Math.round(tgt.x / texel) * texel; tgt.z = Math.round(tgt.z / texel) * texel;
-  DN.update(dt); world.dn.apply(DN, dt);
-  sun.target.position.copy(tgt); sun.position.copy(tgt).addScaledVector(DN.light, 200 + alt * 1.5); sun.target.updateMatrixWorld(); sun.updateMatrixWorld();
-  world.sky.mesh.position.copy(camera.position); world.sky.uniforms.time.value = t;
+  const alt = Math.max(0, camera.position.y - gy - 1.7);
+  camera.getWorldDirection(_fw); _fw.y = 0; if (_fw.lengthSq() > 1e-6) _fw.normalize();
+  const nofog = world.camOverride && world.camOverride.nofog;
+  DN.update(dt); world.sky.uniforms.time.value = t; world.dn.apply(DN, dt); scene.fog.density = updateAtmosphere(DN, Q < 1); if (nofog) scene.fog.density = ATMO.uAtmoP.value.z = 0;
+  world.shadows.update(_v.set(camera.position.x, gy, camera.position.z), _fw, alt, DN.light);
+  world.sky.mesh.position.copy(camera.position); if (world.outskirts?.hills) world.outskirts.hills.position.set(camera.position.x, 0, camera.position.z);
   world.air.update(t, DN, Q);
   S.boatT = (S.boatT || 0) + dt * (1 - 0.97 * DN.night);
-  world.boats.update(S.boatT, dt*(1-DN.night), camera); world.trees.update(t, camera); world.crowd.update(dt, t, camera, P, DN); world.cover.update(camera);
+  world.boats.update(S.boatT, dt*(1-DN.night), camera); world.trees.update(t, camera); world.crowd.update(dt, t, camera, P, DN); world.cover.update(camera); world.motes.update(t, camera, DN, alt);
   const lantern = DN.uGlow.value > 0.15 && P.lantern !== false ? _pl.set(P.pos.x - Math.sin(P.yaw) * 0.55 + Math.cos(P.yaw) * 0.45, P.pos.y + 0.85, P.pos.z - Math.cos(P.yaw) * 0.55 - Math.sin(P.yaw) * 0.45) : null;
   world.lights.update(dt, camera, DN.uGlow.value, world.crowd.lanterns || [], lantern);
   if (world.crowd.lanternMesh) world.crowd.lanternMesh.visible = DN.uGlow.value > 0.01;
@@ -339,7 +358,16 @@ function frame(dt) {
   world.water.enabled = Q >= 1 && wd < 140;
   world.water.update(camera, t, DN.light, sun.color, world.boats);
   renderer.shadowMap.needsUpdate = true;
-  world.contact.render(renderer, scene, camera);
+  { // sun for the shafts, bloom and grade follow the clock
+    const post = world.contact, G = post.grade, n = DN.night, g = DN.gold;
+    post.setSun(DN.sun, DN.lightCol, smoothstep(-2, 6, DN.elev) * (1 - n) * Math.min(1, 0.22 + 0.7 * g + 0.6 * DN.mist)); // high clear sun: hardly any shafts, or they veil the view
+    G.highTint.setRGB(1.03 + 0.02 * g, 1.0, 0.95).lerp(_night1, n);
+    G.shadowTint.setRGB(0.95 - 0.03 * g, 0.98, 1.05 + 0.03 * g).lerp(_night0, n);
+    G.saturation = 1.04 - 0.16 * g - 0.18 * n; G.contrast = 1.07 + 0.03 * n;
+    post.final.uniforms.bloomStrength.value = 0.045 + 0.06 * n + 0.02 * g;
+  }
+  WIND.value = t;
+  world.contact.render(renderer, scene, camera, dt);
   if (((t * 10) | 0) % 3 === 0) { updatePlace(false); updateClock(); }
   // ambience mix
   if (ambience.on && ((t * 10) | 0) % 2 === 0) {
@@ -348,11 +376,7 @@ function frame(dt) {
     ambience.update({ water: Math.exp(-dw / 25), crowd: clamp(near / 25, 0, 1), country: smoothstep(150, 260, P.pos.x), night: DN.night, day: DN.day, hours: DN.hours });
   }
   window.__frames = (window.__frames || 0) + 1;
-  // adaptive quality: if the first seconds in the world run slowly on high, drop to the lighter preset once
-  if (!S.fly && !S.autoQ && Q >= 1 && !params.get('q')) {
-    S.qT = (S.qT || 0) + dt; S.qN = (S.qN || 0) + 1;
-    if (S.qT > 5) { S.autoQ = true; const fps = S.qN / S.qT; if (fps < 26) { Q = 0; applyQuality(); ui.btnQ.textContent = '画质 · 省'; } }
-  }
+  pace(dt);
 }
 
 // ---------------------------------------------------------------- clock
@@ -382,7 +406,9 @@ window.__dn = DN;
 // ---------------------------------------------------------------- boot
 setTimeout(() => build().catch((e) => { console.error(e); ui.loadText.textContent = '场景生成失败：' + e.message; const er = document.getElementById('error'); if (er) { er.hidden = false; er.textContent = '场景生成失败：' + e.message; } }), 60);
 // test hook / deep link: ?at=s,v&yaw=deg
-window.__qm = { enterAt, exitToScroll, arrive, get world() { return world; }, get state() { return S; } };
+window.__qm = { enterAt, exitToScroll, arrive, get world() { return world; }, get state() { return S; },
+  // draw a few frames now and return the picture (used by tools/multishot.mjs)
+  shot(frames = 2, dt = 0.05) { const t0 = performance.now(); for (let i = 0; i < frames; i++) { S.t += dt; frame(dt); } const url = renderer.domElement.toDataURL('image/png'); return { url, ms: Math.round(performance.now() - t0), calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; } };
 if (params.get('at')) {
   const [s, v] = params.get('at').split(',').map(Number); const yaw = params.has('yaw') ? (+params.get('yaw') * Math.PI) / 180 : undefined;
   setTimeout(() => enterAt(s, v, { instant: params.has('instant'), yaw }), 100);

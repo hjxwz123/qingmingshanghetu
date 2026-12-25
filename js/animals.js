@@ -259,7 +259,12 @@ export function makeAnimalMaterial(bake, uTime, species = 'donkey') {
         float fib2 = n3(vec3(q.x * 320.0, q.y * 320.0, q.z * 70.0));
         float mott = n3(q * 5.0);
         float k = 0.86 + 0.16 * fib + 0.07 * fib2 + 0.1 * (mott - 0.5);
-        if (vMat > 4.5) k = 0.9 + 0.12 * n3(q * vec3(60.0, 60.0, 15.0));
+        if (vMat > 4.5) { // hemp sacking: coarse weave, folds, and the ropes that bite into the load
+          float rope = abs(fract(q.z * 4.4 + 0.5) - 0.5) / 4.4, seen = 1.0 - smoothstep(0.004, 0.02, fwidth(q.z) + fwidth(q.y));
+          k = 0.62 + 0.1 * sin(q.z * 420.0) * sin(q.y * 420.0) * seen + 0.3 * n3(q * vec3(16.0, 7.0, 16.0));
+          k *= 0.6 + 0.4 * smoothstep(0.0, 0.055, rope); diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.4, 0.29, 0.17), 0.25);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.2, 0.13, 0.07), 1.0 - smoothstep(0.007, 0.011, rope));
+        }
         diffuseColor.rgb *= k;
       }`,
     fragLights: `

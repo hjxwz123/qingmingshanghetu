@@ -525,16 +525,16 @@ function merge(base, over) { const r = { ...base.rot }; for (const k in over) r[
 
 const makeWalk = walkingClips(HUMAN_RIG);
 export const HUMAN_CLIPS = [
-  makeWalk({ name: 'walk' }),
+  ...makeWalk({ name: 'walk' }),
   { name: 'run', frames: 20, fn: runPose },
   { name: 'idle', frames: 32, fn: (t) => idlePose(t) },
   { name: 'talk', frames: 48, fn: t => socialPose(t,'talk') },
   { name: 'sit', frames: 32, fn: sitPose },
   { name: 'ride', frames: 16, fn: ridePose },
-  makeWalk({ name: 'carry' }),
-  makeWalk({ name: 'pull' }),
-  makeWalk({ name: 'push' }),
-  makeWalk({ name: 'bearer' }),
+  ...makeWalk({ name: 'carry' }),
+  ...makeWalk({ name: 'pull' }),
+  ...makeWalk({ name: 'push' }),
+  ...makeWalk({ name: 'bearer' }),
   { name: 'pole', frames: 32, fn: (t) => { const p = 0.5 - 0.5 * Cc(t); return { rot: { hips: [8 + 10 * p, 0, 0], spine: [8 + 10 * p, 0, 0], chest: [6 + 8 * p, -10, 0], head: [-10 - 8 * p, 0, 0], lThigh: [-18 - 8 * p, 0, 4], lShin: [14 + 10 * p, 0, 0], rThigh: [16, 0, -4], rShin: [6, 0, 0], lUp: [-70 + 45 * p, 0, -6], lLo: [-40 + 25 * p, 0, 0], rUp: [-55 + 45 * p, 0, 8], rLo: [-50 + 30 * p, 0, 0] }, root: [0, -0.04 - 0.05 * p, 0] }; } },
   { name: 'scull', frames: 32, fn: (t) => ({ rot: { hips: [4, 12 * S(t), 0], spine: [6, 8 * S(t), 0], chest: [4, 8 * S(t), 0], head: [-4, -12 * S(t), 0], lThigh: [-12, 0, 6], lShin: [10, 0, 0], rThigh: [10, 0, -6], rShin: [6, 0, 0], lUp: [-55 - 12 * Cc(t), 0, 10], lLo: [-45, 0, 0], rUp: [-58 - 12 * Cc(t), 0, -10], rLo: [-40, 0, 0] }, root: [0.03 * S(t), -0.02, 0] }) },
   { name: 'wave', frames: 24, fn: (t) => merge(idlePose(t, { look: 0.3 }), { rUp: [-150, 0, -20], rLo: [-20 + 25 * S(t * 2), 0, 0], rHand: [0, 0, -10], lUp: [-75, 0, 10], lLo: [-15, 0, 0], head: [-10, 0, 0], chest: [-4, 8, 0] }) },

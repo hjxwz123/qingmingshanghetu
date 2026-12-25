@@ -114,16 +114,19 @@ export function buildTerrain(plan, T, Q) {
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
 varying vec3 vWPos; varying vec3 vWNor;
 uniform sampler2D uAO, uSplat, uSoil, uRoad, uGrass, uGrass2, uField, uMacro, uSoilN, uFieldN, uRoadN; uniform vec4 uRect; uniform float uPhoto;
-vec4 gSplat; float gWet; float gW_G, gW_F, gW_R;`)
+float gFar, gMix;
+// the same picture twice, turned and scaled, swapped in drifting patches; from afar only its mean colour is left, so no grid shows
+vec4 qmTile(sampler2D s, vec2 uv) { vec4 t = mix(texture2D(s, uv), texture2D(s, mat2(0.8, 0.6, -0.6, 0.8) * uv * 0.67 + 0.37), gMix); return vec4(mix(t.rgb, texture2D(s, uv, 9.0).rgb, gFar), mix(t.a, 0.5, gFar * 0.6)); }
+vec4 gSplat; float gWet; float gW_G, gW_F, gW_R; float gPud, gDamp;`)
       .replace('#include <map_fragment>', `
 vec2 wuv = vec2(vWPos.x, -vWPos.z);
 gSplat = texture2D(uSplat, (vWPos.xz - uRect.xy) * uRect.zw);
 float m1 = texture2D(uMacro, wuv * 0.0045).r, m2 = texture2D(uMacro, wuv * 0.0011).g, m3 = texture2D(uMacro, wuv * 0.021).b;
-float camD = length(vWPos - cameraPosition); float nearF = 1.0 - smoothstep(5.0, 32.0, camD);
+float camD = length(vWPos - cameraPosition); gFar = 0.8 * smoothstep(25.0, 150.0, camD) + 0.17 * smoothstep(150.0, 420.0, camD); gMix = smoothstep(0.4, 0.6, texture2D(uMacro, wuv * 0.037 + 0.4).g); float nearF = 1.0 - smoothstep(5.0, 32.0, camD);
 float tsS = mix(0.31, 0.42, uPhoto), tsR = mix(0.23, 0.36, uPhoto), tsG = mix(0.37, 0.4, uPhoto);
-vec4 soilT = texture2D(uSoil, wuv * tsS); vec4 soilD = texture2D(uSoil, wuv * 1.43 + 0.37);
-vec4 roadT = texture2D(uRoad, wuv * tsR); vec4 roadD = texture2D(uRoad, wuv * 1.17 + 0.21);
-vec4 grassT = mix(texture2D(uGrass, wuv * tsG), texture2D(uGrass2, wuv * tsG * 0.9 + 0.31), smoothstep(0.35, 0.75, m2 * 0.6 + m3 * 0.4) * 0.75);
+vec4 soilT = qmTile(uSoil, wuv * tsS); vec4 soilD = texture2D(uSoil, wuv * 1.43 + 0.37);
+vec4 roadT = qmTile(uRoad, wuv * tsR); vec4 roadD = texture2D(uRoad, wuv * 1.17 + 0.21);
+vec4 grassT = mix(qmTile(uGrass, wuv * tsG), qmTile(uGrass2, wuv * tsG * 0.9 + 0.31), smoothstep(0.35, 0.75, m2 * 0.6 + m3 * 0.4) * 0.75);
 vec4 fieldT = texture2D(uField, vec2(wuv.x * 0.17, wuv.y * 0.2));
 vec3 soil = soilT.rgb * (0.8 + 0.42 * m1); soil = mix(soil, soil * vec3(1.06, 0.98, 0.86), m2);
 soil *= mix(1.0, 0.72 + 0.56 * soilD.a, nearF * 0.7);
@@ -132,14 +135,24 @@ vec3 grass = grassT.rgb * (0.82 + 0.36 * m1) * vec3(0.66, 0.84, 0.48); grass = m
 vec3 plowed = fieldT.rgb * vec3(1.04, 0.92, 0.82) * 0.9; vec3 fieldC = mix(plowed, fieldT.rgb, gSplat.a);
 // height-aware blending: grass in tufts, roads settle into hollows
 gW_G = smoothstep(0.32, 0.68, gSplat.g * (0.75 + 0.35 * m3) + (grassT.a - 0.5) * 0.6 + (0.5 - soilT.a) * 0.15);
+// thin spring growth over open ground beyond the walls
+float gThin = smoothstep(0.42, 0.62, m3 * 0.5 + m1 * 0.3 + m2 * 0.2 + (grassT.a - 0.5) * 0.35) * mix(0.55, 1.0, smoothstep(8.0, 45.0, camD)) * mix(0.3, 0.76, smoothstep(${(plan.wall?.x ?? -234).toFixed(1)}, ${((plan.wall?.x ?? -234) + 14).toFixed(1)}, vWPos.x));
+gW_G = max(gW_G * mix(1.0, 0.82 + 0.3 * m3, gFar), gThin);
 gW_F = smoothstep(0.3, 0.7, gSplat.b + (fieldT.a - 0.5) * 0.35);
 gW_R = smoothstep(0.28, 0.72, gSplat.r + (0.5 - roadT.a) * 0.3 + (0.5 - grassT.a) * 0.25 * gSplat.g);
 vec3 gcol = mix(soil, grass, gW_G); gcol = mix(gcol, fieldC, gW_F); gcol = mix(gcol, road, gW_R);
 gWet = 1.0 - smoothstep(${(WATER_Y - 0.05).toFixed(2)}, ${(WATER_Y + 0.75).toFixed(2)}, vWPos.y);
 gcol *= mix(1.0, 0.48, gWet);
+// after spring rain: damp patches and shallow puddles collect in the hollows of the roads
+float pudN = texture2D(uMacro, wuv * 0.043 + 0.17).r * 0.62 + texture2D(uMacro, wuv * 0.19 + 0.53).b * 0.38 + (0.5 - roadT.a) * 0.22;
+float onRoad = gW_R * (1.0 - gW_G) * (1.0 - gWet);
+gDamp = smoothstep(0.58, 0.7, pudN) * onRoad;
+gPud = smoothstep(0.7, 0.725, pudN) * onRoad;
+gcol *= mix(1.0, 0.66, gDamp);
+gcol = mix(gcol, gcol * vec3(0.42, 0.42, 0.40), gPud);
 float gAO = texture2D(uAO, (vWPos.xz - uRect.xy) * uRect.zw).r; gcol *= gAO;
 diffuseColor.rgb *= gcol;`)
-      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(roughness, 0.45, gWet);')
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(mix(mix(roughness, 0.45, gWet), 0.7, gDamp), 0.1, gPud);')
       .replace('#include <normal_fragment_maps>', `
 {
   vec2 wuv2 = vec2(vWPos.x, -vWPos.z);
@@ -150,7 +163,7 @@ diffuseColor.rgb *= gcol;`)
   vec3 nR = texture2D(uRoadN, wuv2 * tsR2).xyz * 2.0 - 1.0;
   float camD2 = length(vWPos - cameraPosition); float nearF2 = 1.0 - smoothstep(5.0, 32.0, camD2);
   vec3 nt = nA + nD * nearF2 * 0.8; nt = mix(nt, nF, gW_F); nt = mix(nt, nR, gW_R * 0.85); nt.xy *= 1.0 - gW_G * 0.4;
-  vec3 nw = normalize(normalize(vWNor) + vec3(nt.x, 0.0, -nt.y) * 1.1);
+  vec3 nw = normalize(normalize(vWNor) + vec3(nt.x, 0.0, -nt.y) * 1.1 * (1.0 - gPud * 0.97) * (1.0 - gDamp * 0.35));
   normal = normalize((viewMatrix * vec4(nw, 0.0)).xyz);
 }`);
   };
@@ -176,7 +189,11 @@ diffuseColor.rgb *= gcol;`)
     g.setIndex(new THREE.BufferAttribute(idx, 1)); g.computeBoundingSphere();
     const m = new THREE.Mesh(g, mat); m.receiveShadow = true; m.castShadow = false; m.matrixAutoUpdate = false; group.add(m);
   }
-  return { group, heightAt, heightFn, H, nx, nz, splat, material: mat, rivF, strF, splatData: sp, splatW: sw, splatH: sh };
+  // ground height as a texture, for weathering on anything that stands on the ground
+  const groundTex = new THREE.DataTexture(THREE.DataUtils ? Uint16Array.from(H, (v) => THREE.DataUtils.toHalfFloat(v)) : H, nx, nz, THREE.RedFormat, THREE.DataUtils ? THREE.HalfFloatType : THREE.FloatType);
+  groundTex.magFilter = groundTex.minFilter = THREE.LinearFilter; groundTex.generateMipmaps = false; groundTex.flipY = false; groundTex.needsUpdate = true;
+  const ground = { tex: groundTex, rect: new THREE.Vector4(WORLD.x0 - RES / 2, WORLD.z0 - RES / 2, 1 / (RES * nx), 1 / (RES * nz)) };
+  return { group, heightAt, heightFn, H, nx, nz, splat, material: mat, rivF, strF, splatData: sp, splatW: sw, splatH: sh, ground };
 }
 
 // ---------------------------------------------------------------- water with planar reflection

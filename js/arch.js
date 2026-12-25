@@ -1,10 +1,13 @@
 import * as THREE from './three.js';
 import { MeshBuilder, RNG, lin, mixc, mulc, jitter, clamp, lerp, smoothstep, TAU } from './util.js';
+import { WARE_MATERIAL, wareGeometries, tradeOf, fitRoom, valance, banner, paintBeam, scroll } from './shopfit.js';
 import { parasol, stallAwning, vendorBench, wares, bambooBlind } from './market.js';
 import { WATER_Y } from './layout.js';
 
 // texture repeats per meter for each material
-const UVS = { roof: 1 / 1.6, thatch: 0.55, wood: 0.75, plaster: 0.45, earth: 0.4, brick: 1.0, cloth: 0.7, mat: 0.6, lattice: 1, sign: 1, dark: 0.5, glow: 1, glaze: 1 };
+const UVS = { roof: 1 / 1.6, thatch: 0.55, wood: 0.75, plaster: 0.45, earth: 0.4, brick: 1.0, cloth: 0.7, mat: 0.6, lattice: 1, sign: 1, dark: 0.5, glow: 1, glaze: 1, banner: 1, lining: 0.45 };
+// seconds, for cloth that moves in the wind
+export const WIND = { value: 0 };
 export const MAT_KEYS = Object.keys(UVS);
 
 // lanterns and lit interiors: positions of every light source, for the dynamic light pool
@@ -32,37 +35,178 @@ export function lantern(K, x, y, z, col = [1.0, 0.84, 0.55], r = 0.2, cord = 0.3
   }
   const v = new THREE.Vector3(x, y, z); if (K.glow.m) v.applyMatrix4(new THREE.Matrix4().fromArray(K.glow.m)); LIGHTS.push({ x: v.x, y: v.y, z: v.z, c: col, radius: r });
 }
-export function makeMaterials(T, signTex, uGlow = { value: 0 }) {
+// ---------------------------------------------------------------- surface shading
+// Song roof tiles: rows of half-round barrel tiles (筒瓦) laid over concave pan
+// tiles (板瓦), each course overlapping the one below. Shaded per pixel from
+// the roof's own uv (u across the slope, v up it, 1.6 m per unit), so every
+// roof gets real tile relief, cavities, per-tile colour and grime without the
+// geometry cost. The relief fades out before it gets small enough to shimmer.
+const ROOF_COMMON = `
+uniform sampler2D uQMacro;
+float qmH1(float n) { return fract(sin(n * 127.1 + 31.7) * 43758.5453); }
+float qmH2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+const float QM_BAY = 0.38, QM_CRS = 0.27, QM_BW = 0.40;
+// m in metres (x across, y up-slope). Returns height; t = (barrel 0..1 profile, inside-barrel flag, pan 0..1 from centre, course phase)
+float qmRoofH(vec2 m, out vec4 t) {
+  float cu = m.x / QM_BAY;
+  float xb = abs(fract(cu) - 0.5) * 2.0;
+  float bi = floor(cu + 0.5), pi = floor(cu);
+  float tb = clamp((xb - (1.0 - QM_BW)) / QM_BW, 0.0, 1.0);
+  float prof = sqrt(max(0.0, 1.0 - (1.0 - tb) * (1.0 - tb)));
+  float xp = clamp(xb / (1.0 - QM_BW), 0.0, 1.0);
+  float fb = fract(m.y / QM_CRS + qmH1(bi) * 0.9);
+  float fp = fract(m.y / QM_CRS + qmH1(pi + 17.0) * 0.9 + 0.5);
+  float inB = step(1e-4, tb);
+  float hPan = 0.034 * xp * xp + 0.022 * (1.0 - fp);
+  float hBar = 0.05 + 0.055 * prof + 0.011 * (1.0 - fb);
+  t = vec4(prof, inB, xp, mix(fp, fb, inB));
+  return mix(hPan, hBar, inB);
+}`;
+const ROOF_MAP = `
+vec2 qmM = vMapUv * 1.6;
+vec4 qmT; float qmH0 = qmRoofH(qmM, qmT);
+vec4 qmTx; float qmHx = qmRoofH(qmM + vec2(0.006, 0.0), qmTx);
+vec4 qmTy; float qmHy = qmRoofH(qmM + vec2(0.0, 0.006), qmTy);
+float qmAA = 1.0 - smoothstep(0.16, 0.5, max(fwidth(qmM.x / QM_BAY), fwidth(qmM.y / QM_CRS) * 0.7));
+vec2 qmGrad = clamp(vec2(qmHx - qmH0, qmHy - qmH0) / 0.006, -2.6, 2.6) * qmAA;
+vec3 qmN = normalize(vec3(-qmGrad, 1.0));
+float qmInB = qmT.y, qmProf = qmT.x, qmXp = qmT.z, qmF = qmT.w;
+// cavities: pan channels against the barrels, under each course's lip, barrel joints
+float qmAO = mix(1.0, 0.34, smoothstep(0.3, 1.0, qmXp) * (1.0 - qmInB));
+qmAO *= 1.0 - 0.34 * smoothstep(0.72, 1.0, qmF);
+qmAO *= mix(1.0, mix(0.5, 1.0, smoothstep(0.0, 0.7, qmProf)), qmInB);
+qmAO = mix(0.82, qmAO, qmAA);
+// reduced-fired grey clay, tile by tile
+float qmCu = qmM.x / QM_BAY;
+vec2 qmId = qmInB > 0.5 ? vec2(floor(qmCu + 0.5), floor(qmM.y / QM_CRS + qmH1(floor(qmCu + 0.5)) * 0.9)) : vec2(floor(qmCu) + 31.0, floor(qmM.y / QM_CRS + qmH1(floor(qmCu) + 17.0) * 0.9 + 0.5));
+float qmV = qmH2(qmId);
+vec3 qmClay = vec3(0.168, 0.168, 0.166) * mix(1.0, 0.84 + 0.32 * qmV, qmAA);
+qmClay *= mix(vec3(1.0), mix(vec3(1.04, 1.0, 0.95), vec3(0.96, 1.0, 1.05), qmH2(qmId * 1.7 + 3.1)), qmAA);
+qmClay *= mix(1.0, mix(0.8 - 0.16 * smoothstep(0.2, 1.0, qmXp), 0.86 + 0.34 * qmProf, qmInB), qmAA); // worn crowns, dark channels
+// grime and moss settle in the channels; rain streaks run down the slope
+float qmStreak = texture2D(uQMacro, vec2(qmM.x * 0.55, qmM.y * 0.06)).b;
+float qmMoss = smoothstep(0.5, 0.82, texture2D(uQMacro, qmM * 0.21 + 0.37).r) * (1.0 - qmInB * 0.7) * smoothstep(0.2, 0.9, qmXp + 0.3 * (1.0 - qmAA));
+qmClay = mix(qmClay, qmClay * vec3(0.74, 0.82, 0.6), qmMoss * 0.55);
+qmClay *= 0.84 + 0.3 * qmStreak;
+qmClay *= 0.92 + 0.16 * texture2D(uQMacro, qmM * 0.031).g;
+float qmGrain = dot(texture2D(map, vMapUv * 2.7).rgb, vec3(0.3, 0.59, 0.11));
+qmClay *= clamp(1.0 + 1.3 * (qmGrain - 0.113), 0.75, 1.25);
+diffuseColor.rgb *= qmClay * mix(1.0, qmAO, 0.45);`;
+
+// Shared weathering for walls, timber, earth and brick: mud splashed up the
+// foot of everything that stands on the ground, rain streaks down vertical
+// faces, and a slow tonal drift that breaks up texture repetition.
+function weather(mat, ground, macro, grime, streak, key, lift = 1) {
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uQMacro = { value: macro }; sh.uniforms.uGroundH = { value: ground.tex }; sh.uniforms.uGroundR = { value: ground.rect };
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vQW; varying vec3 vQN;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec4 qwp = vec4(transformed, 1.0); vec3 qwn = objectNormal;
+        #ifdef USE_INSTANCING
+          qwp = instanceMatrix * qwp; qwn = mat3(instanceMatrix) * qwn;
+        #endif
+        vQW = (modelMatrix * qwp).xyz; vQN = normalize(mat3(modelMatrix) * qwn);`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vQW; varying vec3 vQN; uniform sampler2D uQMacro, uGroundH; uniform vec4 uGroundR;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+float qmGrime = 0.0;
+{
+  vec3 qn = normalize(vQN);
+  float vert = 1.0 - abs(qn.y);
+  vec2 along = vec2(dot(vQW.xz, vec2(-qn.z, qn.x)), vQW.y);
+  float up = vQW.y - texture2D(uGroundH, (vQW.xz - uGroundR.xy) * uGroundR.zw).r;
+  float n1 = texture2D(uQMacro, along * vec2(0.31, 0.47) + vQW.xz * 0.013).r;
+  float drift = texture2D(uQMacro, vQW.xz * 0.037 + vec2(vQW.y * 0.021)).g;
+  float st = texture2D(uQMacro, vec2(along.x * 0.57, along.y * 0.043)).b;
+  qmGrime = (1.0 - smoothstep(0.02, 0.32 + 0.6 * n1, up)) * ${grime.toFixed(2)};
+  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.56, 0.5, 0.43), qmGrime);
+  diffuseColor.rgb *= 1.0 - ${streak.toFixed(2)} * vert * smoothstep(0.48, 0.86, st) * smoothstep(0.25, 1.4, up);
+  diffuseColor.rgb *= (0.87 + 0.26 * drift) * ${lift === 1 ? '1.0' : `vec3(${(lift * 1.06).toFixed(2)}, ${(lift * 0.97).toFixed(2)}, ${(lift * 0.84).toFixed(2)})`};
+}`)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = min(1.0, roughnessFactor + qmGrime * 0.12);');
+  };
+  mat.customProgramCacheKey = () => 'qmweather-' + key;
+  return mat;
+}
+// Walls of rooms open to the street catch the lamplight after dark.
+function lamplit(mat, uGlow) {
+  const inner = mat.__qmHook; // the hook weather() installed (see atmosphere.js)
+  mat.onBeforeCompile = (sh) => { inner.call(mat, sh); sh.uniforms.uGlow = uGlow; sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uGlow;').replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * vec3(1.0, 0.55, 0.22) * uGlow * 0.55;'); };
+  mat.customProgramCacheKey = () => 'qmlining'; return mat;
+}
+// Banners swing from their upper edge; the blue channel of the vertex colour says how freely.
+function windy(mat) {
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uWind = WIND; sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nuniform float uWind;')
+      .replace('#include <color_vertex>', '#include <color_vertex>\nvColor = vec3(color.r);')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+  { float k = color.b, ph = uWind * 1.7 + position.x * 0.31 + position.z * 0.23; transformed += normal * (k * k * (0.3 * sin(ph) + 0.12) + k * 0.05 * sin(ph * 2.7 - k * 6.0)); transformed.y += k * k * 0.04 * abs(sin(ph)); }`);
+  };
+  mat.customProgramCacheKey = () => 'qmbanner'; return mat;
+}
+let _flatGround = null;
+function flatGround() {
+  if (!_flatGround) { const t = new THREE.DataTexture(new Float32Array([0]), 1, 1, THREE.RedFormat, THREE.FloatType); t.magFilter = t.minFilter = THREE.NearestFilter; t.needsUpdate = true; _flatGround = { tex: t, rect: new THREE.Vector4(0, 0, 0, 0) }; }
+  return _flatGround;
+}
+
+export function makeMaterials(T, signTex, uGlow = { value: 0 }, ground = null) {
   const std = (o) => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0, ...o });
+  ground = ground || flatGround();
   const glow = std({ roughness: 0.55, side: THREE.DoubleSide });
   glow.onBeforeCompile = (sh) => { sh.uniforms.uGlow = uGlow; sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uGlow;').replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance = vColor.rgb * vec3(1.0, 0.8, 0.6) * uGlow * 1.7;'); };
   glow.customProgramCacheKey = () => 'qmglow';
   const lat = std({ map: T.lattice, roughness: 0.85 });
   lat.onBeforeCompile = (sh) => { sh.uniforms.uGlow = uGlow; sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uGlow;').replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * vec3(1.0, 0.6, 0.28) * uGlow * 0.5;'); };
   lat.customProgramCacheKey = () => 'qmlattice';
+  const roof = std({ map: T.roof.map, normalMap: T.roof.normalMap, roughness: 0.8 });
+  roof.onBeforeCompile = (sh) => {
+    sh.uniforms.uQMacro = { value: T.macro };
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\n' + ROOF_COMMON)
+      .replace('#include <map_fragment>', ROOF_MAP)
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix(0.9, 0.76, qmProf * qmInB * qmAA) - 0.06 * qmMoss;')
+      .replace('#include <normal_fragment_maps>', `
+  vec3 qmD = texture2D(normalMap, vNormalMapUv * 2.7).xyz * 2.0 - 1.0;
+  vec3 mapN = normalize(vec3(qmN.xy + qmD.xy * 0.22 * qmAA, qmN.z));
+  vec3 qmW = tbn * mapN; float qmL = dot(qmW, qmW); normal = qmL > 1e-8 && qmL < 1e8 ? qmW * inversesqrt(qmL) : vec3(0.0, 0.0, 1.0); // hip roofs end in points without a direction`)
+      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= qmAO; reflectedLight.indirectSpecular *= qmAO;');
+  };
+  roof.customProgramCacheKey = () => 'qmroof';
   return {
     glow,
     glaze: std({ roughness: 0.25 }),
-    roof: std({ map: T.roof.map, normalMap: T.roof.normalMap, roughnessMap: T.roof.arm || null, aoMap: T.roof.arm || null, aoMapIntensity: 0.8, roughness: T.roof.arm ? 1 : 0.8, normalScale: new THREE.Vector2(1.3, 1.3) }),
+    roof,
     thatch: std({ map: T.thatch.map, normalMap: T.thatch.normalMap, roughnessMap: T.thatch.arm || null, aoMap: T.thatch.arm || null, roughness: T.thatch.arm ? 1 : 0.97, normalScale: new THREE.Vector2(1.5, 1.5) }),
-    wood: std({ map: T.wood.map, normalMap: T.wood.normalMap, roughnessMap: T.wood.arm || null, aoMap: T.wood.arm || null, aoMapIntensity: 0.7, roughness: T.wood.arm ? 1 : 0.78 }),
-    plaster: std({ map: T.plaster.map, normalMap: T.plaster.normalMap, roughnessMap: T.plaster.arm || null, roughness: T.plaster.arm ? 1 : 0.93 }),
-    earth: std({ map: (T.rammed || T.earth).map, normalMap: (T.rammed || T.earth).normalMap, roughnessMap: (T.rammed || T.earth).arm || null, aoMap: (T.rammed || T.earth).arm || null, roughness: 1 }),
-    brick: std({ map: T.brick.map, normalMap: T.brick.normalMap, roughness: 0.9 }),
+    wood: weather(std({ map: T.wood.map, normalMap: T.wood.normalMap, roughnessMap: T.wood.arm || null, aoMap: T.wood.arm || null, aoMapIntensity: 0.7, roughness: T.wood.arm ? 1 : 0.78 }), ground, T.macro, 0.5, 0.08, 'wood', 1.55),
+    plaster: weather(std({ map: T.plaster.map, normalMap: T.plaster.normalMap, roughnessMap: T.plaster.arm || null, roughness: T.plaster.arm ? 1 : 0.93 }), ground, T.macro, 0.72, 0.17, 'plaster'),
+    lining: lamplit(weather(std({ map: T.plaster.map, normalMap: T.plaster.normalMap, roughness: 0.93 }), ground, T.macro, 0.2, 0.1, 'plaster'), uGlow),
+    earth: weather(std({ map: (T.rammed || T.earth).map, normalMap: (T.rammed || T.earth).normalMap, roughnessMap: (T.rammed || T.earth).arm || null, aoMap: (T.rammed || T.earth).arm || null, roughness: 1 }), ground, T.macro, 0.45, 0.1, 'earth'),
+    brick: weather(std({ map: T.brick.map, normalMap: T.brick.normalMap, roughness: 0.9 }), ground, T.macro, 0.6, 0.12, 'brick'),
     cloth: std({ map: T.cloth.map, normalMap: T.cloth.normalMap, roughness: 0.92, side: THREE.DoubleSide }),
     mat: std({ map: T.mat.map, normalMap: T.mat.normalMap, roughness: 0.92, side: THREE.DoubleSide }),
     lattice: lat,
     sign: std({ map: signTex, roughness: 0.75 }),
     dark: std({ roughness: 1 }),
+    pot: std({ roughness: 0.5 }),
+    banner: windy(std({ map: signTex, roughness: 0.85, side: THREE.DoubleSide })),
   };
 }
 
+const _instM = new THREE.Matrix4();
 export class Kit {
   constructor(cellX = 120, cellZ = 200) {
     this.cx = cellX; this.cz = cellZ;
     this.cells = new Map();
     this.steamSources = [];
     this.detailCells = new Map();
+    this.instCells = new Map();
+  }
+  // A fitting repeated across town, placed by a matrix in the cell's current local space.
+  static instance(c, kind, local, tint = null) {
+    const m = _instM; if (c.wood.m) m.fromArray(c.wood.m).multiply(local); else m.copy(local);
+    const e = m.elements; const key = Math.floor(e[12] / 32) + ',' + Math.floor(e[14] / 32);
+    let cell = c.kit.instCells.get(key); if (!cell) c.kit.instCells.set(key, cell = {});
+    const arr = cell[kind] || (cell[kind] = []); for (let i = 0; i < 16; i++) arr.push(e[i]);
+    if (tint) (arr.tint || (arr.tint = [])).push(tint[0], tint[1], tint[2]);
   }
   at(x, z) {
     const i = Math.floor((x + 520) / this.cx), j = Math.floor((z + 320) / this.cz); const k = i * 100 + j;
@@ -81,7 +225,7 @@ export class Kit {
     let cell = cells.get(key);
     if (!cell) {
       cell = {};
-      for (const material of ['wood', 'cloth', 'mat', 'dark', 'glaze']) {
+      for (const material of ['wood', 'cloth', 'mat', 'dark', 'glaze', 'sign']) {
         cell[material] = new MeshBuilder(null, 64);
         cell[material].uvScale = UVS[material];
       }
@@ -92,11 +236,19 @@ export class Kit {
   }
   build(materials, group, details = []) {
     let tris = 0;
+    // Static geometry never changes once on the GPU: drop each builder as soon
+    // as its geometry exists, and the CPU-side arrays once they are uploaded.
+    const release = function () { this.array = null; };
     const addCell = (cell, parent) => {
       for (const m of MAT_KEYS) {
         const b = cell[m];
-        if (!b || b.empty) continue;
-        const mesh = new THREE.Mesh(b.toGeometry(), materials[m]);
+        if (!b) continue;
+        cell[m] = null;
+        if (b.empty) continue;
+        const geometry = b.toGeometry();
+        for (const k in geometry.attributes) geometry.attributes[k].onUpload(release);
+        geometry.index.onUpload(release);
+        const mesh = new THREE.Mesh(geometry, materials[m]);
         mesh.castShadow = !['sign', 'lattice', 'dark', 'glow'].includes(m);
         mesh.receiveShadow = true; mesh.matrixAutoUpdate = false;
         tris += b.ni / 3; parent.add(mesh);
@@ -110,37 +262,75 @@ export class Kit {
       group.add(batch);
       details.push({ batch, bounds: new THREE.Box3().setFromObject(batch) });
     }
+    const geos = instGeometries(), matFor = { tile: materials.dark, rafter: materials.wood, base: materials.dark };
+    for (const k in WARE_MATERIAL) matFor[k] = materials[WARE_MATERIAL[k]];
+    const v = new THREE.Vector3();
+    for (const cell of this.instCells.values()) {
+      const batch = new THREE.Group(), bounds = new THREE.Box3();
+      for (const kind in cell) {
+        const arr = cell[kind], n = arr.length / 16;
+        const mesh = new THREE.InstancedMesh(geos[kind], matFor[kind], n);
+        mesh.instanceMatrix.array.set(arr); mesh.instanceMatrix.needsUpdate = true; if (arr.tint) mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(arr.tint), 3);
+        for (let i = 0; i < n; i++) bounds.expandByPoint(v.set(arr[i * 16 + 12], arr[i * 16 + 13], arr[i * 16 + 14]));
+        mesh.castShadow = kind === 'tile' || kind === 'rafter'; mesh.receiveShadow = true; mesh.matrixAutoUpdate = false; mesh.computeBoundingSphere();
+        tris += (geos[kind].index.count / 3) * n; batch.add(mesh);
+      }
+      group.add(batch); bounds.expandByScalar(1.5); details.push({ batch, bounds });
+    }
+    this.instCells.clear(); this.cells.clear(); this.detailCells.clear();
     return tris;
   }
 }
 
 // ---------------------------------------------------------------- palette
 const C = {
-  roof: lin(0xffffff, 0.92), ridge: lin(0x3a3a38), wood: [0.95, 0.9, 0.84], woodDark: [0.62, 0.55, 0.5], red: [1.45, 0.42, 0.40], green: [0.42, 0.75, 0.6],
+  roof: lin(0xffffff, 0.92), ridge: lin(0x3a3a38), wood: [0.95, 0.9, 0.84], woodDark: [0.62, 0.55, 0.5], red: [0.98, 0.37, 0.36], green: [0.42, 0.75, 0.6],
   plaster: [0.95, 0.93, 0.9], dado: [0.62, 0.55, 0.46], interior: [0.32, 0.29, 0.26], soffit: [0.6, 0.52, 0.45], earth: [1, 1, 1], brick: [0.95, 0.95, 0.95],
   thatchUnder: [0.45, 0.4, 0.33], dark: lin(0x120e0b), mud: [1.0, 0.94, 0.86], white: [1, 1, 1],
 };
 
 // ---------------------------------------------------------------- roofs
 // Barrel tile ends expose a hollow half-round lip above the rafter tails.
+// Tile ends and rafter tails along a tiled eave, placed as instances of one
+// shared shape each (see Kit.instance). The tile ends sit on the barrel rows of
+// the roof shader: every 0.38 m from the roof's centre line.
+const _im = new THREE.Matrix4(), _ix = new THREE.Vector3(), _iy = new THREE.Vector3(), _iz = new THREE.Vector3(), _iup = new THREE.Vector3(0, 1, 0);
+function placeAlong(K, kind, a, b) {
+  _iz.set(b[0] - a[0], b[1] - a[1], b[2] - a[2]); const len = _iz.length(); if (len < 0.03) return; _iz.multiplyScalar(1 / len);
+  _ix.crossVectors(_iup, _iz).normalize(); _iy.crossVectors(_iz, _ix);
+  _im.set(_ix.x, _iy.x, _iz.x * len, a[0], _ix.y, _iy.y, _iz.y * len, a[1], _ix.z, _iy.z, _iz.z * len, a[2], 0, 0, 0, 1);
+  Kit.instance(K, kind, _im);
+}
 function eaveTiles(K, halfWidth, halfDepth, sign, heightAt, inset) {
-  const count = Math.floor((2 * halfWidth - 0.5) / 0.38);
-  const clay = lin(0x5c605d), lip = lin(0x747773);
-  for (let i = 0; i < count; i++) {
-    const x = (i - (count - 1) / 2) * 0.38;
+  const kmax = Math.floor((halfWidth - 0.25) / 0.38);
+  for (let i = 0; i <= 2 * kmax; i++) {
+    const x = (i - kmax) * 0.38;
     // Shorten the outer tiles where the hip turns.
     const run = Math.min(inset, halfWidth - Math.abs(x) - 0.08);
-    const tile = (angle, radius, q) => [x + Math.cos(angle)*radius,
-      heightAt(x, q) + Math.sin(angle)*radius + 0.015, sign*(halfDepth - q)];
-    for (let j = 0; j < 6; j++) {
-      const a = j*Math.PI/6, b = (j+1)*Math.PI/6;
-      const face = (P, col) => sign > 0 ? K.dark.quad(...P, col) : K.dark.quad(...P.reverse(), col);
-      face([tile(a, 0.094, run), tile(a, 0.094, -0.11), tile(b, 0.094, -0.11), tile(b, 0.094, run)].reverse(), clay);
-      face([tile(a, 0.071, -0.11), tile(a, 0.094, -0.11), tile(b, 0.094, -0.11), tile(b, 0.071, -0.11)], lip);
-    }
-    if (i % 2 === 0) K.wood.beam([x, heightAt(x, run) - 0.23, sign*(halfDepth-run)],
-      [x, heightAt(x, 0) - 0.23, sign*halfDepth], 0.095, 0.12, C.woodDark);
+    if (run < 0.08) continue;
+    placeAlong(K, 'tile', [x, heightAt(x, -0.11), sign * (halfDepth + 0.11)], [x, heightAt(x, run), sign * (halfDepth - run)]);
+    if (i % 2 === 0) placeAlong(K, 'rafter', [x, heightAt(x, 0) - 0.23, sign * halfDepth], [x, heightAt(x, run) - 0.23, sign * (halfDepth - run)]);
   }
+}
+// shared shapes for the instanced fittings, in their own unit space
+let _instGeo = null;
+function instGeometries() {
+  if (_instGeo) return _instGeo;
+  const t = new MeshBuilder(null, 128); t.uvScale = 1;
+  const clay = lin(0x4e5254), lipC = lin(0x656967), R = 0.076, r = 0.056;
+  const P = (a, rad, z) => [Math.cos(a) * rad, Math.sin(a) * rad + 0.015, z];
+  for (let j = 0; j < 6; j++) {
+    const a = j * Math.PI / 6, b = (j + 1) * Math.PI / 6;
+    t.quad(P(a, R, 0), P(b, R, 0), P(b, R, 1), P(a, R, 1), clay);   // barrel shell, z = 0 at the eave end
+    t.quad(P(b, r, 0), P(b, R, 0), P(a, R, 0), P(a, r, 0), lipC);   // end ring facing out over the eave
+    t.tri([0, 0.015, 0.006], P(b, r, 0.006), P(a, r, 0.006), mulc(clay, 0.8)); t.tri([0, 0.015, 0], P(b, 0.022, 0), P(a, 0.022, 0), lipC); // 瓦当: closed end with a raised boss
+  }
+  const w = new MeshBuilder(null, 64); w.uvScale = 0.75;
+  w.box(0, -0.06, 0.5, 0.095, 0.12, 1, C.woodDark);
+  const s = new MeshBuilder(null, 128); s.uvScale = 1;
+  s.lathe(0, 0, 0, [[0.192, 0], [0.19, 0.03], [0.169, 0.08], [0.146, 0.12], [0.138, 0.14], [0, 0.14]], 10, [0.2, 0.195, 0.18]);
+  _instGeo = { tile: t.toGeometry(), rafter: w.toGeometry(), base: s.toGeometry(), ...wareGeometries(MeshBuilder) };
+  return _instGeo;
 }
 
 function ridgeFinial(K, x, y, sign) {
@@ -200,8 +390,8 @@ export function roof(K, r) {
       if (sz > 0) Bu.quad([a[0], a[1] - th, a[2]], [b[0], b[1] - th, b[2]], [b[0], b[1], b[2]], [a[0], a[1], a[2]], thatch ? soff : C.woodDark);
       else Bu.quad([b[0], b[1] - th, b[2]], [a[0], a[1] - th, a[2]], [a[0], a[1], a[2]], [b[0], b[1], b[2]], thatch ? soff : C.woodDark);
     }
-    if (r.chiwen && !thatch) {
-      eaveTiles(Kit.detail(K), X, Z, sz, (x, q) => yq(q) + lift(x, sz*(Z-q)), Math.min(0.95, r.o));
+    if (!thatch) { // tile ends and rafter tails along every tiled eave (close-range detail batch)
+      eaveTiles(K, X, Z, sz, (x, q) => yq(q) + lift(x, sz*(Z-q)), Math.min(0.95, r.o));
     }
     // gable / xieshan side edge strip along x = ±m (rows whose edge is vertical-ish)
     if (type !== 'hip') {
@@ -274,7 +464,11 @@ export function roof(K, r) {
     for (const sx of [1, -1]) {
       const xe = sx * (Rr + (type === 'gable' ? 0.0 : 0.15));
       if (r.chiwen) ridgeFinial(K, xe, yR, sx);
-      else K.roof.box(xe, yR + 0.2, 0, 0.28, 0.42, 0.4, rc);
+      else { // 蝎子尾: the ridge's end tiles sweep up and curl outward
+        const tail = [[-0.45, 0.02, 0.17], [-0.15, 0.06, 0.17], [0.08, 0.14, 0.16], [0.26, 0.3, 0.14], [0.36, 0.48, 0.11], [0.37, 0.6, 0.085], [0.31, 0.68, 0.06]];
+        K.dark.tube(tail.map(([u, v, rr]) => [xe + sx * u, yR + v, 0, rr]), 7, lin(0x4a4e4c), 0.5, lin(0x5b5f5c));
+        K.dark.box(xe - sx * 0.2, yR - 0.02, 0, 0.5, 0.22, 0.34, lin(0x4c504e));
+      }
     }
     // hip ridges
     if (type !== 'gable') {
@@ -448,8 +642,6 @@ function furnish(K, b, y0, w, d, xDoor, rng, woodC, solids, gy) {
         K.wood.box(-farSide * (w / 2 - 0.55), y0, Bk + 0.25, 0.9, 1.7, 0.45, dark); add(-farSide * (w / 2 - 0.55), Bk + 0.25, 0.45, 0.25, 1.7);
         K.wood.box(0, y0, Bk + 0.1, Math.min(2.2, w * 0.3), 1.9, 0.05, [0.72, 0.62, 0.48]); // painted screen
       }
-    } else if (!b.tables) { // open shops already have shelves and a counter: add a table at the back
-      const tx = farSide * (w / 2 - 1.2); sqTable(K, tx, y0, Bk + 1.6, 0.75, wc); stool(K, tx - 0.6, y0, Bk + 1.6, wc); add(tx, Bk + 1.6, 0.4, 0.4, 0.8); lamp(tx, y0 + 0.79, Bk + 1.6);
     }
   }
 }
@@ -471,7 +663,10 @@ export function buildHouse(kit, b, ctx) {
   const farm = b.type === 'farm';
   const thatchRoof = b.roof === 'thatch' || b.roof === 'thatchHip';
   const bh = b.base ?? 0.4; const colH = b.colH ?? 3.3; const stories = b.stories || 1;
-  const woodC = b.red ? C.red : farm ? mulc(C.wood, rng.range(0.65, 0.8)) : jitter(rng.chance(0.3) ? C.woodDark : C.wood, rng, 0.08);
+  const signText = (b.signs || []).map((g) => ctx.signText[g.id] || '').join(''), shopFront = b.type === 'shop' || b.type === 'shed';
+  const trade = shopFront ? tradeOf(b, signText) : null; b.lacquer = b.caiLou || (trade === 'wine' && rng.chance(0.55)) || (b.district === 'city' && shopFront && rng.chance(0.22));
+  const postC = b.red || b.lacquer ? jitter(C.red, rng, 0.08) : null; // earth-red lacquer on posts, rails and lattice
+  const woodC = b.red ? postC : b.lacquer ? jitter(mulc(C.woodDark, 1.05), rng, 0.06) : farm ? mulc(C.wood, rng.range(0.65, 0.8)) : jitter(rng.chance(0.3) ? C.woodDark : C.wood, rng, 0.08);
   const plasterC = jitter(C.plaster, rng, 0.05); const roofT = mulc(C.roof, rng.range(0.82, 1.02));
   const wallMat = farm ? 'earth' : 'plaster'; const wallC = farm ? jitter(C.mud, rng, 0.06) : plasterC;
   const drop = (b._gmin != null ? gy - b._gmin : 0) + 0.5;
@@ -495,7 +690,14 @@ export function buildHouse(kit, b, ctx) {
     const yT = y0 + ch;
     // columns
     const ns = Math.max(1, Math.round(d / 3.6));
-    const colAt = (x, z) => { K.wood.cyl([x, y0, z], [x, yT, z], rc * 1.06, rc * 0.94, halls ? 8 : 6, woodC); if (!farm && y0 === Y0) K.brick.box(x, y0 - 0.02, z, rc * 3.2, 0.14, rc * 3.2, [0.7, 0.68, 0.64]); };
+    const colAt = (x, z) => {
+      K.wood.cyl([x, y0, z], [x, yT, z], rc * 1.06, rc * 0.94, halls ? 10 : 8, postC || woodC);
+      if (!farm && y0 === Y0) {
+        K.brick.box(x, y0 - 0.02, z, rc * 3.2, 0.08, rc * 3.2, [0.7, 0.68, 0.64]);
+        // 覆盆柱础: a low stone drum swelling out from the plinth (close-range instance)
+        const k = rc / 0.13; Kit.instance(K, 'base', _im.makeScale(k, k, k).setPosition(x, y0 + 0.06, z));
+      }
+    };
     for (let i = 0; i <= nb; i++) { const x = -w / 2 + i * bw; colAt(x, d / 2); colAt(x, -d / 2); }
     for (let k = 1; k < ns; k++) { const z = -d / 2 + (k * d) / ns; colAt(-w / 2, z); colAt(w / 2, z); }
     // beams
@@ -533,18 +735,15 @@ export function buildHouse(kit, b, ctx) {
     const latt = (x0, x1, ya, yb, paper) => {
       K.lattice.quad([x0, ya, zF + 0.13], [x1, ya, zF + 0.13], [x1, yb, zF + 0.13], [x0, yb, zF + 0.13], C.white, paper ? [0.5, 0, 1, 1] : [0, 0, 0.5, 1]);
       const detail = Kit.detail(K);
-      for (const x of [x0, (x0 + x1)/2, x1]) detail.wood.box(x, ya, zF + 0.14, 0.065, yb-ya, 0.075, woodC);
-      detail.wood.box((x0+x1)/2, ya + (yb-ya)*0.7, zF + 0.15, x1-x0, 0.048, 0.075, woodC);
+      for (const x of [x0, (x0 + x1)/2, x1]) detail.wood.box(x, ya, zF + 0.14, 0.065, yb-ya, 0.075, postC || woodC);
+      detail.wood.box((x0+x1)/2, ya + (yb-ya)*0.7, zF + 0.15, x1-x0, 0.048, 0.075, postC || woodC);
     };
     if (front === 'open' || front === 'shutters') {
-      // interior: dark floor, shaded back wall
-      K.wood.box(0, y0, 0, w - 0.3, 0.05, d - 0.3, mulc(C.woodDark, 0.55));
-      K.plaster.box(0, y0, -d / 2 + 0.14, w - 0.4, wh, 0.04, C.interior);
-      for (const sx of [1, -1]) K.plaster.box(sx * (w / 2 - 0.14), y0, 0, 0.04, wh, d - 0.4, C.interior);
-      // shelves with goods
-      if (rng.chance(0.75)) { const sw = w * rng.range(0.4, 0.8); K.wood.box(0, y0, -d / 2 + 0.55, sw, 1.1, 0.6, C.woodDark); K.wood.box(0, y0 + 1.6, -d / 2 + 0.4, sw, 0.05, 0.4, C.woodDark); goods(K, 0, y0 + 1.1, -d / 2 + 0.55, sw, 0.5, rng); goods(K, 0, y0 + 1.65, -d / 2 + 0.4, sw, 0.3, rng); }
-      // counter
-      if (b.counter || rng.chance(0.5)) { const cw = Math.min(w * 0.38, 4.2); const side = rng.sign(); K.wood.box(side * (w / 2 - cw / 2 - 0.3), y0, zF - 0.6, cw, 0.95, 0.55, woodC); goods(K, side * (w / 2 - cw / 2 - 0.3), y0 + 0.95, zF - 0.6, cw, 0.45, rng); }
+      K.wood.box(0, y0, 0, w - 0.3, 0.05, d - 0.3, mulc(C.wood, 0.72));
+      const put = (kind, x, y, z, sx, sy, sz, ry, c) => { const k = Math.cos(ry), n = Math.sin(ry); _im.set(k * sx, 0, n * sz, x, 0, sy, 0, y, -n * sx, 0, k * sz, z, 0, 0, 0, 1); Kit.instance(K, kind, _im, c); };
+      const seat = (K2, x, z, y, r) => { Kit.push(K2, 0, y, 0, 0); table(K2, x, z, 0, r); Kit.pop(K2); Kit.detail(K2); };
+      b._trade = fitRoom(K, Kit.detail(K), b, { y0: y0 + 0.05, w, d, wh, rng, woodC, atlas, trade, put, table: seat });
+      if (front === 'open' && rng.chance(b.caiLou ? 0 : 0.5)) valance(Kit.detail(K), w, nb, yT - 0.32, zF + 0.16, rng, b._trade);
       if (front === 'shutters') {
         for (let i = 0; i < nb; i++) {
           if (i === Math.floor(nb / 2)) continue;
@@ -589,7 +788,8 @@ export function buildHouse(kit, b, ctx) {
       if (y0 === Y0) {
         // interior: floor and lime-washed (or earthen) wall linings, so the inside reads as a room
         if (farm) K.earth.box(0, y0 - 0.02, 0, w - 0.3, 0.05, d - 0.3, [0.56, 0.48, 0.38]); else K.wood.box(0, y0 - 0.02, 0, w - 0.3, 0.05, d - 0.3, mulc(C.woodDark, 0.62));
-        const lin2 = farm ? [0.66, 0.58, 0.47] : [0.78, 0.74, 0.67];
+        const lin2 = farm ? [0.8, 0.68, 0.52] : [0.92, 0.82, 0.66];
+        if (!farm && b.type !== 'warehouse') { scroll(Kit.detail(K), atlas, w * 0.22, y0 + wh - 0.35, -d / 2 + wallT / 2 + 0.06, 0.62, rng); scroll(Kit.detail(K), atlas, w * 0.22 + 0.85, y0 + wh - 0.35, -d / 2 + wallT / 2 + 0.06, 0.62, rng); }
         K[farm ? 'earth' : 'plaster'].box(0, y0, -d / 2 + wallT / 2 + 0.02, w - wallT - 0.1, wh, 0.03, lin2);
         for (const sx of [1, -1]) if (b._side?.[sx]) K[farm ? 'earth' : 'plaster'].box(sx * (w / 2 - wallT / 2 - 0.02), y0, 0, 0.03, wh, d - wallT - 0.1, lin2);
       }
@@ -604,15 +804,17 @@ export function buildHouse(kit, b, ctx) {
   // dougong bracket sets
   const dgH = halls ? 0.75 : 0.18;
   if (halls) {
+    // underside of the sweeping eave, e metres out from the columns: brackets and eave beam stay below the tiles
+    const ov = b.over ?? 1.6, Zq = d / 2 + ov, sag = (t) => 0.36 * t + 0.64 * t * t, under = (e) => yTop + dgH + 0.05 - (b.pitch ?? 0.5) * Zq * (sag(ov / Zq) - sag(Math.max(0, ov - e) / Zq));
     const dg = (x, z, sz) => {
       K.wood.box(x, yTop, z, 0.42, 0.2, 0.42, woodC);
       K.wood.box(x, yTop + 0.2, z + sz * 0.12, 0.85, 0.16, 0.32, C.green);
       K.wood.box(x, yTop + 0.36, z + sz * 0.28, 1.2, 0.16, 0.28, woodC);
       K.wood.box(x, yTop + 0.26, z + sz * 0.45, 0.2, 0.2, 1.0, woodC);
-      K.wood.box(x, yTop + 0.52, z + sz * 0.62, 0.9, 0.16, 0.26, C.green);
+      K.wood.box(x, Math.min(yTop + 0.52, under(0.76) - 0.17), z + sz * 0.62, 0.9, 0.16, 0.26, C.green);
     };
     for (let i = 0; i <= nb; i++) { const x = -w / 2 + i * bw; dg(x, d / 2, 1); dg(x, -d / 2, -1); if (i < nb) { dg(x + bw / 2, d / 2, 1); dg(x + bw / 2, -d / 2, -1); } }
-    K.wood.box(0, yTop + 0.62, d / 2 + 0.75, w + 1.6, 0.18, 0.2, woodC); K.wood.box(0, yTop + 0.62, -d / 2 - 0.75, w + 1.6, 0.18, 0.2, woodC);
+    const yE = Math.min(yTop + 0.62, under(0.86) - 0.2); K.wood.box(0, yE, d / 2 + 0.75, w + 1.6, 0.18, 0.2, woodC); K.wood.box(0, yE, -d / 2 - 0.75, w + 1.6, 0.18, 0.2, woodC);
   }
   if (stories === 2) {
     // skirt roof & balcony (平坐)
@@ -622,11 +824,13 @@ export function buildHouse(kit, b, ctx) {
     floorTop = yb + 0.4;
     // railing on the balcony front
     const zR = d / 2 + 0.2;
-    for (let x = -w / 2; x <= w / 2 + 0.01; x += 1.1) K.wood.box(x, floorTop, zR, 0.08, 0.95, 0.08, b.red ? C.red : woodC);
-    K.wood.box(0, floorTop + 0.9, zR, w + 0.1, 0.08, 0.1, b.red ? C.red : woodC); K.wood.box(0, floorTop + 0.45, zR, w + 0.1, 0.05, 0.06, b.red ? C.red : woodC);
+    for (let x = -w / 2; x <= w / 2 + 0.01; x += 1.1) K.wood.box(x, floorTop, zR, 0.08, 0.95, 0.08, postC || woodC);
+    K.wood.box(0, floorTop + 0.9, zR, w + 0.1, 0.08, 0.1, postC || woodC); K.wood.box(0, floorTop + 0.45, zR, w + 0.1, 0.05, 0.06, postC || woodC);
     yTop = storey(floorTop, colH * 0.86, 'lattice', true);
   }
   const beamTop = yTop + dgH;
+  if (halls || b.caiLou) for (let i = 0; i < nb; i++) { const x = -w / 2 + i * bw; paintBeam(Kit.detail(K), x + 0.2, x + bw - 0.2, Y0 + colH - 0.34, d / 2 + 0.12, 0.34); }
+  if (trade === 'wine' && !b.caiLou && b.front !== 'wall') banner(K, atlas, rng.pick(['flag0', 'flag1', 'flag2']), rng.sign() * (w / 2 - 0.7), Y0 + colH - 0.25, d / 2 + 0.2, 1);
   // roof
   const overhang = b.over ?? (thatchRoof ? 0.6 : halls ? 1.6 : rng.range(1.0, 1.3));
   const pitch = b.pitch ?? (thatchRoof ? rng.range(0.78, 0.95) : halls ? 0.5 : rng.range(0.52, 0.62));
@@ -689,7 +893,7 @@ export function buildHouse(kit, b, ctx) {
     const red = (b.tables > 0 || /酒|店|正店|脚店|香醪/.test((b.signs || []).map((g) => ctx.signText[g.id] || '').join(''))) && rng.chance(0.6);
     const col = red ? [1.0, 0.36, 0.2] : [1.0, 0.84, 0.55];
     for (const sx of w > 7 ? [-1, 1] : [rng.sign ? rng.sign() : 1]) lantern(K, sx * (w / 2 - 0.9), Y0 + colH - 0.78, d / 2 + 0.42, col, 0.19, 0.3);
-    if (b.front === 'open' || b.front === 'shutters') { const zb = -d / 2 + 0.14; K.glow.quad([-w / 2 + 0.4, Y0 + 0.5, zb], [w / 2 - 0.4, Y0 + 0.5, zb], [w / 2 - 0.4, Y0 + colH - 0.7, zb], [-w / 2 + 0.4, Y0 + colH - 0.7, zb], [0.3, 0.2, 0.12]);
+    if (b.front === 'open' || b.front === 'shutters') {
       const v = new THREE.Vector3(0, Y0 + colH * 0.6, d / 2 - 1.2); if (K.glow.m) v.applyMatrix4(new THREE.Matrix4().fromArray(K.glow.m)); LIGHTS.push({ x: v.x, y: v.y, z: v.z, c: [1.0, 0.62, 0.3], room: true }); }
   } else if (b.type === 'pavilion' && b.tables > 0) lantern(K, 0, Y0 + colH - 0.8, 0, [1.0, 0.84, 0.55], 0.22, 0.3);
   // signs

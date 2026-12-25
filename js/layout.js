@@ -417,7 +417,7 @@ export function buildPlan(seed = 20261119) {
         if (!rng.chance(dens)) continue;
         const off = r.width / 2 + rng.range(1.2, 3.5);
         const x = a.x - a.dz * side * off, z = a.z + a.dx * side * off;
-        const t = r.kind === 'country' ? (x > 290 ? rng.pick(['bare', 'bare', 'tall']) : rng.pick(['bare', 'bare', 'willow', 'oldWillow', 'tall'])) : rng.pick(['willow', 'willow', 'leafy', 'oldWillow']);
+        const t = r.kind === 'country' ? (x > 290 ? rng.pick(['bare', 'bloom', 'tall']) : rng.pick(['bare', 'bloom', 'willow', 'oldWillow', 'tall'])) : rng.pick(['willow', 'willow', 'leafy', 'bloom', 'oldWillow']);
         addTree(x, z, t, rng.range(0.9, 1.25));
       }
     }
@@ -431,12 +431,12 @@ export function buildPlan(seed = 20261119) {
     // cluster around noise
     if (fbm(noise, x * 0.015, z * 0.015, 3) < (country ? -0.15 : 0.05)) continue;
     let type;
-    if (country) type = x > 290 ? rng.pick(['bare', 'bare', 'bare', 'tall']) : rng.pick(['bare', 'willow', 'oldWillow', 'tall', 'bare']);
-    else type = rng.pick(['willow', 'leafy', 'bare', 'bare', 'tall', 'oldWillow']);
+    if (country) type = x > 290 ? rng.pick(['bare', 'bloom', 'bare', 'tall']) : rng.pick(['bare', 'willow', 'oldWillow', 'tall', 'bloom']);
+    else type = rng.pick(['willow', 'leafy', 'bloom', 'bare', 'tall', 'oldWillow']);
     addTree(x, z, type, rng.range(0.8, 1.3));
   }
   // city courtyard trees
-  for (let i = 0; i < 160; i++) { const x = rng.range(-495, -268), z = rng.range(-280, 280); if (rng.chance(0.5)) addTree(x, z, rng.pick(['leafy', 'willow', 'leafy', 'tall']), rng.range(0.8, 1.2)); }
+  for (let i = 0; i < 160; i++) { const x = rng.range(-495, -268), z = rng.range(-280, 280); if (rng.chance(0.5)) addTree(x, z, rng.pick(['leafy', 'willow', 'bloom', 'tall']), rng.range(0.8, 1.2)); }
   // no trunk may stand inside a house (all buildings can be entered)
   const inHouse = (t) => plan.buildings.some((b) => { const c = Math.cos(b.rot || 0), s = Math.sin(b.rot || 0); const dx = t.x - b.x, dz = t.z - b.z; const lx = dx * c - dz * s, lz = dx * s + dz * c; return Math.abs(lx) < b.w / 2 + 0.9 && Math.abs(lz) < b.d / 2 + 0.9; });
   plan.trees = trees.filter((t) => !inHouse(t));

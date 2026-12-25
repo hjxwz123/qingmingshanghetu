@@ -1,0 +1,42 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#888}canvas{display:block}</style></head><body>
+<script type="module">
+// Contact sheet of a walk cycle: one row per template and view, n phases side by side.
+// ?only=man,scholar&clip=walk_normal&n=8&views=side,front&zoom=1&legs=0
+import * as THREE from '../js/three.js';
+const P = new URLSearchParams(location.search);
+const names = (P.get('only') || 'man').split(','); globalThis.__peopleBase = '../assets/people/'; globalThis.__peopleOnly = names;
+const { peopleLibrary } = await import('../js/people.js');
+const views = (P.get('views') || 'side').split(','), n = +(P.get('n') || 8), clips = (P.get('clip') || 'walk').split(',');
+const r = new THREE.WebGLRenderer({ antialias: true }); r.setSize(innerWidth, innerHeight); r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap; r.autoClear = false;
+r.toneMapping = THREE.ACESFilmicToneMapping; r.toneMappingExposure = 1.0; document.body.appendChild(r.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0.62, 0.66, 0.7);
+const sun = new THREE.DirectionalLight(0xfff0dc, 3); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.02;
+const sc = sun.shadow.camera; sc.left = sc.bottom = -9; sc.right = sc.top = 9; scene.add(sun, sun.target); sun.position.set(6, 9, 5);
+scene.add(new THREE.HemisphereLight(0xa8b8d0, 0x6b5e4c, 1.0));
+const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d'); x.fillStyle = '#9a8a6c'; x.fillRect(0, 0, 64, 64); x.fillStyle = '#8b7b5e'; x.fillRect(0, 0, 32, 32); x.fillRect(32, 32, 32, 32);
+const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(100, 100); tex.colorSpace = THREE.SRGBColorSpace;
+const g = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshStandardMaterial({ map: tex, roughness: 1 })); g.rotation.x = -Math.PI / 2; g.receiveShadow = true; scene.add(g);
+const L = await peopleLibrary(1, { value: 0 });
+const lin = (h) => { const c = new THREE.Color(h); return [c.r, c.g, c.b]; };
+const cols = [['#b8ab90','#5c5345','#6e3b2c'],['#5d6f86','#3d3a36','#2b3442'],['#e2dccd','#4a5466','#3b4a6a'],['#c98f84','#7f4a44','#9fb19b']];
+const groups = [];
+const lod = +(P.get('lod') || 0), sp = +(P.get('sp') || 1.25);
+const pair = P.has('pair'); // pair=1: the n-th clip belongs to the n-th template
+names.forEach((nm, ti) => (pair ? [clips[ti] || clips[0]] : clips).forEach((cn) => {
+  const t = L.templates[nm]; const cl = t.clips[cn] || t.clips.idle; const G = new THREE.Group(); G.visible = false; scene.add(G);
+  const mk = (ry, place) => { const geom = t.geoms[lod].clone(); const m = new THREE.InstancedMesh(geom, t.material, n); const o = new THREE.Object3D();
+    const C = cols[ti % 4]; const rep = (a, k) => { const f = new Float32Array(n * k); for (let i = 0; i < n; i++) f.set(a, i * k); return new THREE.InstancedBufferAttribute(f, k); };
+    geom.setAttribute('iCol1', rep(lin(C[0]), 3)); geom.setAttribute('iCol2', rep(lin(C[1]), 3)); geom.setAttribute('iCol3', rep(lin(C[2]), 3)); geom.setAttribute('iMisc', rep([0, 0.95, 0.5, 0.4], 4));
+    const ic = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) { o.position.set((i - (n - 1) / 2) * sp, 0, 0); o.rotation.y = ry; o.updateMatrix(); m.setMatrixAt(i, o.matrix); ic.set([cl.row, cl.frames, +(P.get('t0') || 0) + i / n, 0], i * 4); }
+    geom.setAttribute('iClip', new THREE.InstancedBufferAttribute(ic, 4)); m.castShadow = m.receiveShadow = true; m.frustumCulled = false; m.customDepthMaterial = t.material.userData.depth; return m; };
+  for (const v of views) { const H = new THREE.Group(); H.add(mk(v === 'side' ? Math.PI / 2 : v === 'back' ? Math.PI : v === 'q' ? 0.7 : 0)); H.visible = false; scene.add(H); groups.push(H); }
+}));
+const cam = new THREE.PerspectiveCamera(20, 1, 0.1, 100);
+const rows = groups.length, zoom = +(P.get('zoom') || 1), ty = +(P.get('ty') || 0.86);
+let fr = 0; function loop() {
+  const W = innerWidth, H = innerHeight, h = Math.floor(H / rows); r.setScissorTest(true);
+  groups.forEach((G, i) => { groups.forEach((q) => (q.visible = q === G)); r.setViewport(0, H - (i + 1) * h, W, h); r.setScissor(0, H - (i + 1) * h, W, h); cam.aspect = W / h; const dist = Math.max(1.02, n * sp / 2 / (W / h) + 0.02) / Math.tan(10 * Math.PI / 180) / zoom; cam.position.set(0, ty + 0.35, dist); cam.lookAt(0, ty, 0); cam.updateProjectionMatrix(); r.clear(); r.render(scene, cam); });
+  window.__frames = ++fr; if (fr < 4) requestAnimationFrame(loop); }
+loop();
+</script></body></html>

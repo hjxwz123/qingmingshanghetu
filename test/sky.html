@@ -1,0 +1,18 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#000}canvas{display:block}</style></head><body>
+<script type="module">
+// Sky look-dev: ?times=9,12,17.6&yaw=0,90&pitch=12&fov=62 (one cell per time and yaw; yaw 0 looks north)
+import * as THREE from '../js/three.js';
+import { makeSky, CloudPanorama, SkyTable } from '../js/sky.js';
+import { DayNight } from '../js/daynight.js';
+const P = new URLSearchParams(location.search), num = (k, d) => (P.get(k) || d).split(',').map(Number);
+const r = new THREE.WebGLRenderer({ antialias: false }); r.setSize(innerWidth, innerHeight); r.toneMapping = THREE.ACESFilmicToneMapping; r.autoClear = false; document.body.appendChild(r.domElement);
+const times = num('times', '9'), yaws = num('yaw', '0'), pitch = num('pitch', '12')[0], cam = new THREE.PerspectiveCamera(num('fov', '62')[0], 1, 0.1, 3000);
+const air = { table: new SkyTable(), panorama: new CloudPanorama(num('q', '1')[0]) }, sky = makeSky(new THREE.Vector3(0, 1, 0), air), scene = new THREE.Scene(); scene.add(sky.mesh);
+const rows = times.length, W = Math.floor(innerWidth / yaws.length), H = Math.floor(innerHeight / rows); r.setScissorTest(true);
+const log = [];
+times.forEach((h, j) => { const D = new DayNight(h); D.update(0); const u = sky.uniforms; u.sunDir.value.copy(D.sun); u.sunCol.value.copy(D.tint).multiplyScalar(3.4); u.zenith.value.copy(D.zenith); u.horizon.value.copy(D.horizon); u.ground.value.copy(D.fog).multiplyScalar(0.9); u.moonDir.value.copy(D.moon); u.night.value = D.night;
+  const f = (c) => c.toArray().map((v) => v.toFixed(3)).join(' '); log.push(`${h}h el ${D.elev.toFixed(0)} zenith ${f(D.zenith)} horizon ${f(D.horizon)} light ${f(D.lightCol)} x${D.lightI.toFixed(2)}`);
+  air.table.sunY = 9; air.table.update(D.sun.y, true); r.setScissorTest(false); air.panorama.fill(r, D, num('t', '0')[0]); r.toneMappingExposure = D.exposure; r.setScissorTest(true);
+  yaws.forEach((y, i) => { r.setViewport(i * W, innerHeight - (j + 1) * H, W, H); r.setScissor(i * W, innerHeight - (j + 1) * H, W, H); cam.aspect = W / H; cam.updateProjectionMatrix(); cam.rotation.set(pitch * Math.PI / 180, -y * Math.PI / 180, 0, 'YXZ'); r.clear(); r.render(scene, cam); }); });
+console.log(log.join('\n')); window.__skylog = log; window.__frames = 9;
+</script></body></html>

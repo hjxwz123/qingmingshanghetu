@@ -209,7 +209,7 @@ export class Player {
     }
     const clipName = this.sitting ? 'sit' : this.fly && !this.onGround ? 'idle' : groundSpeed > 3.2 ? 'run' : moving ? 'walk' : 'idle';
     this.clipName = clipName;
-    const advance = clipName === 'run' ? distance / 2.8 : clipName === 'walk' ? distance / this.avatar.walkStride : dt * 0.12;
+    const advance = clipName === 'run' ? distance / 3.7 : /* what the planted foot covers in the run clip */ clipName === 'walk' ? distance / this.avatar.strideAt(groundSpeed) : dt * 0.12;
     this.gait = ((this.gait || 0) + advance) % 1;
     this.phase = this.gait * Math.PI * 2;
     this.bob = moving && this.onGround ? Math.sin(this.phase * 2) * (clipName === 'run' ? 0.05 : 0.03) * Math.min(1, this.speed / 2) : this.bob * 0.9;

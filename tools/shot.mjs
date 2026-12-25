@@ -8,7 +8,7 @@ const page = await browser.newPage(); await page.setViewport({ width: +w, height
 const logs = []; page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`)); page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}\n${e.stack}`));
 const t0 = Date.now();
 await page.goto(q.startsWith('http') ? q : `http://127.0.0.1:8091/${q}`, { waitUntil: 'load', timeout: 120000 });
-const needWorld = q.includes('at=') || q.includes('chars') || q.includes('mh.html');
+const needWorld = q.includes('at=') || q.includes('chars') || q.includes('mh.html') || q.includes('walk.html');
 try {
   if (needWorld) await page.waitForFunction('(window.__frames||0) >= 3', { timeout: +wait * 1000, polling: 1000 });
   else await new Promise((r) => setTimeout(r, 4000));

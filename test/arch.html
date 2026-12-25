@@ -1,0 +1,22 @@
+<!doctype html><html><head><meta charset="utf-8"><base href="/"><title>houses</title></head><body><script type="module">
+// Building look-dev: a short street of houses with the game's materials, light, haze and post chain.
+import * as THREE from '/js/three.js';
+import { stage } from '/test/stage.js';
+import { buildSignAtlas, SCROLLS } from '/js/textures.js';
+import { Kit, WIND, makeMaterials, buildHouse } from '/js/arch.js';
+const st = await stage(), text = { a: '王家罗明匹帛铺', b: '新酒', c: '赵太丞家', d: '茶坊', e: '香铺' };
+const atlas = buildSignAtlas([{ id: 'a', text: text.a, dir: 'v', style: 'board' }, { id: 'b', text: text.b, dir: 'v', style: 'red' }, { id: 'c', text: text.c, dir: 'h', style: 'board' }, { id: 'd', text: text.d, dir: 'h', style: 'light' }, { id: 'e', text: text.e, dir: 'v', style: 'light' }, { id: 'flag0', text: '新酒', dir: 'v', style: 'flag' }, { id: 'flag1', text: '小酒', dir: 'v', style: 'flag', dye: '#7c3328' }, { id: 'flag2', text: '酒', dir: 'v', style: 'flag' }, ...SCROLLS], '"Ma Shan Zheng", serif');
+const mats = makeMaterials(st.T, atlas.tex, st.DN.uGlow, null), kit = new Kit(), ctx = { heightAt: () => 0, solids: [], atlas, signText: text };
+const sign = (id, mount = 'stand', side = 1) => [{ id, mount, side }];
+const houses = [
+  { x: -23, z: -9, w: 12, d: 9, type: 'shop', roof: 'gable', front: 'open', stories: 1, colH: 3.4, base: 0.4, signs: sign('a') },
+  { x: -9, z: -10, w: 13, d: 10, type: 'shop', roof: 'xieshan', front: 'open', stories: 2, colH: 3.4, base: 0.5, signs: sign('b') },
+  { x: 5, z: -9, w: 12, d: 9, type: 'shop', roof: 'gable', front: 'open', stories: 1, colH: 3.4, base: 0.35, signs: sign('c', 'plaque') },
+  { x: 18, z: -9, w: 11, d: 8, type: 'shop', roof: 'gable', front: 'open', stories: 1, colH: 3.3, base: 0.35, signs: sign('e'), awning: true },
+  { x: -14, z: 14, w: 16, d: 10, type: 'hall', roof: 'xieshan', front: 'door', stories: 1, colH: 4.4, base: 1.0, rot: Math.PI, dougong: true, red: true },
+  { x: 6, z: 13, w: 11, d: 8, type: 'house', roof: 'gable', front: 'lattice', stories: 1, colH: 3.2, base: 0.4, rot: Math.PI },
+  { x: 20, z: 13, w: 9, d: 6, type: 'farm', roof: 'thatch', front: 'door', stories: 1, colH: 2.7, base: 0.25, rot: Math.PI },
+];
+for (const b of houses) buildHouse(kit, b, ctx);
+const details = []; const g = new THREE.Group(); console.log('tris', kit.build(mats, g, details)); st.scene.add(g); st.onFrame = () => { WIND.value = st.t; }; window.__frames = 1;
+</script></body></html>

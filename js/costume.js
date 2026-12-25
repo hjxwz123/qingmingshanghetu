@@ -58,7 +58,7 @@ export function makeOrnament(name, geo, template) {
   let anchor = -1, best = -Infinity;
   for (let i = 0; i < position.count; i++) {
     const x = position.getX(i), y = position.getY(i), z = position.getZ(i);
-    const material = aDroop.array[4*i + 3];
+    const material = aDroop.array[4*i + 3] & 31;
     if (material !== (pin ? 4 : SILK)) continue;
     if (!pin && (z < waist[2]+0.035*scale || Math.abs(y-waist[1]) > 0.095*scale)) continue;
     const score = pin ? y - 1.2*Math.abs(z - head[2] + 0.085*scale) - 0.5*Math.abs(x) : z - 3*Math.abs(x-0.115*scale) - 4*Math.abs(y-waist[1]-0.01*scale);
